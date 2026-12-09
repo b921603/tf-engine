@@ -6,7 +6,6 @@ live-fetch rotation, password auto-relogin. See docs/DESIGN.md.
 """
 import argparse
 import difflib
-import gzip
 import html
 import io
 import base64
@@ -16,6 +15,7 @@ import re
 import unicodedata
 import subprocess
 import sys
+import tempfile
 import time
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -284,7 +284,6 @@ def ensure_channels(dry=False):
         r = req("POST", f"{EUDIC}/ting/CreatePrivateChannel",
                 data={"name": nm, "thumb": "", "channelType": "",
                       "description": TFS_DESC}, timeout=45)
-        ok = r.status_code == 200
         made.append(nm)
         log(f"  create {nm}: {r.status_code} {(r.text or '')[:60]}")
         time.sleep(GAP)
@@ -465,11 +464,13 @@ except Exception:
     eudic_slots = None
 
 
-def post_article(cid, mid, title, lrc, desc, thumb_fid, intros=""):
-    """slot-governed 薄殼（統御層故障自動降級直上；TTL 600s 自動釋放）。"""
+def post_article(cid, mid, title, lrc, desc, thumb_fid, intros="", claim_slot=False):
+    """Edit-only full-field POST (no audio upload/transcode).
+    Cover/metadata updates do not consume server audio-transcode slots; only
+    claim a slot when explicitly requested (claim_slot=True)."""
     pat = os.environ.get("GH_PAT", "")
     sid = None
-    if eudic_slots and pat:
+    if claim_slot and eudic_slots and pat:
         try:
             sid = eudic_slots.claim("tff", mid, pat, wait_min=6, ttl=600, log=log)
         except Exception:
@@ -646,8 +647,10 @@ def eudic_login(user, pwd):
 def update_cookie_secret(raw):
     """Write the refreshed cookie back into the repo secret EUDIC_COOKIE
     (needs GH_PAT with Secrets:write)."""
-    pat, repo = os.environ.get("GH_PAT", ""), os.environ.get("GH_REPO",
-                                                              "b921603/htf-sync")
+    pat = os.environ.get("GH_PAT", "")
+    repo = (os.environ.get("GH_REPO")
+            or os.environ.get("GITHUB_REPOSITORY")
+            or "b921603/tf-engine")
     if not pat:
         log("  GH_PAT missing — secret not updated (cookie valid for this run only)")
         return False
@@ -692,7 +695,9 @@ _RSS_MEMO = {"ts": 0.0, "items": None}
 
 
 # ─── co-worker claims: git-as-queue (GA oldest-first ⇄ box newest-first) ───
-GH_REPO = os.environ.get("TFS_GH_REPO", "b921603/tff-sync")
+GH_REPO = (os.environ.get("TFS_GH_REPO")
+           or os.environ.get("GITHUB_REPOSITORY")
+           or "b921603/tf-engine")
 CLAIM_TTL = 2 * 3600          # a claim older than this is expired
 
 
@@ -793,12 +798,6 @@ def rss_items():
 
 
 def _parse_rss(txt):
-    items = []
-    for block in re.findall(r"<item>(.*?)</item>", txt, re.S):
-        def g(tag, blk=block):
-            m = re.search(rf"<{tag}[^>]*>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</{tag}>",
-                          blk, re.S)
-            return html.unescape(m.group(1)).strip() if m else ""
     items = []
     for block in re.findall(r"<item>(.*?)</item>", txt, re.S):
         def g(tag, blk=block):
@@ -1093,10 +1092,32 @@ def shutil_ff():
     return shutil.which("ffmpeg")
 
 
+def _audio_tmp_dir():
+    """Temporary audio dir outside BASE/state so media never enters actions/cache."""
+    d = os.path.join(tempfile.gettempdir(), "tfs_audio")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _cleanup_audio(key, br=None, parts=()):
+    """Remove source, transcoded audio, and all segment parts after episode processing."""
+    tmp = _audio_tmp_dir()
+    br = br or os.environ.get("TFS_AUDIO_BITRATE", "32k")
+    victims = {os.path.join(tmp, f"{key}.mp3"), os.path.join(tmp, f"{key}_{br}.mp3")}
+    for pp, _, _ in (parts or ()):
+        if pp:
+            victims.add(pp)
+    for p in victims:
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except Exception:
+            pass
+
+
 def prep_audio(url, key):
     """download → mono (TFS_AUDIO_BITRATE, default 32k) → [(path, s0, dur)] (≤3600s parts)."""
-    tmp = os.path.join(BASE, "audio")
-    os.makedirs(tmp, exist_ok=True)
+    tmp = _audio_tmp_dir()
     src = os.path.join(tmp, f"{key}.mp3")
     br = os.environ.get("TFS_AUDIO_BITRATE", "32k")
     conv = os.path.join(tmp, f"{key}_{br}.mp3")
@@ -1141,7 +1162,7 @@ def prep_audio(url, key):
         pp = os.path.join(tmp, f"{key}_p{i+1}.mp3")
         if not os.path.isfile(pp) or os.path.getsize(pp) < 10000:
             sp.run([ffpath(), "-y", "-ss", str(s0), "-t", str(min(SEG, dur - s0)),
-                    "-i", conv, "-ac", "1", "-b:a", "32k", "-ar", "32000", pp],
+                    "-i", conv, "-ac", "1", "-b:a", br, "-ar", "32000", pp],
                    capture_output=True, timeout=1800)
         if os.path.isfile(pp) and os.path.getsize(pp) > 10000:
             parts.append((pp, s0, min(SEG, dur - s0)))
@@ -1283,6 +1304,9 @@ def reconcile_done(done, items=None):
     partial crashes without dup risk)."""
     if items is None:
         items = rss_items()
+    if not any(e["url"] and e["guid"] not in done for e in items):
+        log("reconcile: 0 undone items — skip 9-channel scan")
+        return 0
     by_c = {}
     chans = tfs_channels()
     t_r0 = time.time()
@@ -1412,7 +1436,7 @@ def sync_one(e, done, omap, dry=False):
             slug = "official"
     key = re.sub(r"[^A-Za-z0-9]+", "_", e["guid"])[:40] or str(int(e["ts"]))
     if e["guid"] in audio_lost():
-        log(f"  ⊘ audio officially lost (no fabrication) — skipped, cataloged")
+        log("  ⊘ audio officially lost (no fabrication) — skipped, cataloged")
         ledger_append({"ts": time.strftime("%F %T"), "title": title,
                        "how": "audio-lost-skip", "guid": e["guid"]})
         done.setdefault(e["guid"], {"title": f"{e['date']} {title}".strip(),
@@ -1420,105 +1444,105 @@ def sync_one(e, done, omap, dry=False):
                                     "how": "audio-lost", "cid": cid})
         wj(art_path("done.json"), done)
         return False
+    br = os.environ.get("TFS_AUDIO_BITRATE", "32k")
     parts = prep_audio(e["url"], key)
     if not parts:
+        _cleanup_audio(key, br, parts)
         ledger_append({"ts": time.strftime("%F %T"), "title": title,
                        "how": "audio-failed"})
         ntfy("TFF GA: audio failed", f"⚠️ 音檔下載/轉檔失敗：《{title[:60]}》（#{num}）", 4)
         return False
-    # official cover — immediately-then-use (fid GC ~80 s)
-    thumb = ""
-    img_url = e["image"] or omap.get(norm_title(title), "")
-    if img_url and not dry:
-        try:
-            img = requests.get(img_url, headers=UA, timeout=60).content
-            if img:
-                thumb = eudic_upload("thumb", f"{key}.jpg", img, "image/jpeg") or ""
-                log(f"  cover fid={thumb[:40]}")
-        except Exception as ex:
-            log(f"  cover err: {str(ex)[:70]}")
-    flrc = full_lrc(lines)
-    desc = compose_desc(title, flrc, e["desc"])
-    date = e["date"]
-    ok_all = True
-    media_first = ""
-    # crash-resume: skip parts that already exist (channel listing ∪ parts ledger)
-    exp = expected_parts(e)
-    have = count_channel_parts(cid, title)
-    ledger_parts = parts_ledger_load(e["guid"])   # 即時落帳（timeout-kill 防護）
-    if exp and ledger_parts and len(ledger_parts) >= exp and have is not None and have < exp:
-        log(f"  ⧗ ledger has {len(ledger_parts)}/{exp} parts — trusting ledger over listing lag")
-    have_eff = max(have or 0, len(ledger_parts or []))
-    have = have_eff
-    if exp and have >= exp:
-        done[e["guid"]] = {"title": f"{date} {title}".strip(),
-                           "at": time.strftime("%F %T"), "cid": cid,
-                           "how": "already-complete"}
-        wj(art_path("done.json"), done)
-        log(f"  ⊚ all {have} parts already exist — marked done")
-        return False
-    skip = have if (exp and have) else 0
-    if skip:
-        log(f"  ↻ resume: skipping existing parts 1..{skip} (have {have}/{exp or '?'})")
-    for i, (pf, s0, plen) in enumerate(parts):
-        if i < skip:
-            continue
-        t = title if len(parts) == 1 else f"{title}（{i+1}/{len(parts)}）"
-        full = f"{date} {t}".strip()
-        if dry:
-            log(f"  【dry】part {i+1}/{len(parts)} {plen}s ｜ "
-                f"lrc={len(lines)}句 ｜ desc={len(desc)}字 ｜ title={full[:60]}"
-                f" ｜ cid={cid}")
-            continue
-        fid = eudic_upload("media", f"{key}_{i+1}.mp3",
-                           open(pf, "rb").read(), "audio/mpeg")
-        if not fid:
-            ok_all = False
-            ledger_append({"ts": time.strftime("%F %T"), "title": title,
-                           "how": "media-upload-failed", "part": i + 1})
-            ntfy("TFF GA: media upload failed",
-                 f"⚠️ 分片 {i+1} 上傳失敗（WAF 節流窗？）：《{title[:50]}》——"
-                 "本集不寫 done，下輪自動續傳", 4)
-            return False
-        media_first = media_first or fid
-        lrc_part = to_lrc(lines, s0, s0 + plen)
-        data = {"id": "", "title": full, "channelId": cid, "thumb": thumb,
-                "media": fid, "voice": "", "textAudioMode": "standard",
-                "podcastVoices": "", "podcastSpeakers": "", "lrc": lrc_part,
-                "needProcessLrc": "true", "needKeepformat": "false",
-                "reformatParagraph": "true", "splitLongSentence": "true",
-                "needMachineTranslation": "false",
-                "needAISubtitle": "false" if lrc_part else "true",
-                "description": desc[:3000], "mediatype": "0", "intros": "",
-                "istiming": "false", "timing": "", "html": "",
-                "insertImage": "false", "mdChapterId": ""}
-        okp = False
-        for k in range(6):
+    try:
+        # official cover — immediately-then-use (fid GC ~80 s)
+        thumb = ""
+        img_url = e["image"] or omap.get(norm_title(title), "")
+        if img_url and not dry:
             try:
-                r = req("POST", f"{EUDIC}/ting/uploadprivatemedia", data=data,
-                        timeout=90)
-            except AuthError:
-                raise
+                img = requests.get(img_url, headers=UA, timeout=60).content
+                if img:
+                    thumb = eudic_upload("thumb", f"{key}.jpg", img, "image/jpeg") or ""
+                    log(f"  cover fid={thumb[:40]}")
             except Exception as ex:
-                log(f"  create try{k}: net err {str(ex)[:70]}")
-                time.sleep(20 + 15 * k)
+                log(f"  cover err: {str(ex)[:70]}")
+        flrc = full_lrc(lines)
+        desc = compose_desc(title, flrc, e["desc"])
+        date = e["date"]
+        ok_all = True
+        media_first = ""
+        # crash-resume: skip parts that already exist (channel listing ∪ parts ledger)
+        exp = expected_parts(e)
+        have = count_channel_parts(cid, title)
+        ledger_parts = parts_ledger_load(e["guid"])   # 即時落帳（timeout-kill 防護）
+        if exp and ledger_parts and len(ledger_parts) >= exp and have is not None and have < exp:
+            log(f"  ⧗ ledger has {len(ledger_parts)}/{exp} parts — trusting ledger over listing lag")
+        have_eff = max(have or 0, len(ledger_parts or []))
+        have = have_eff
+        if exp and have >= exp:
+            done[e["guid"]] = {"title": f"{date} {title}".strip(),
+                               "at": time.strftime("%F %T"), "cid": cid,
+                               "how": "already-complete"}
+            wj(art_path("done.json"), done)
+            log(f"  ⊚ all {have} parts already exist — marked done")
+            return False
+        skip = have if (exp and have) else 0
+        if skip:
+            log(f"  ↻ resume: skipping existing parts 1..{skip} (have {have}/{exp or '?'})")
+        for i, (pf, s0, plen) in enumerate(parts):
+            if i < skip:
                 continue
-            if r.status_code == 200 and '"code":200' in (r.text or "").replace(" ", ""):
-                okp = True
+            t = title if len(parts) == 1 else f"{title}（{i+1}/{len(parts)}）"
+            full = f"{date} {t}".strip()
+            if dry:
+                log(f"  【dry】part {i+1}/{len(parts)} {plen}s ｜ "
+                    f"lrc={len(lines)}句 ｜ desc={len(desc)}字 ｜ title={full[:60]}"
+                    f" ｜ cid={cid}")
+                continue
+            fid = eudic_upload("media", f"{key}_{i+1}.mp3",
+                               open(pf, "rb").read(), "audio/mpeg")
+            if not fid:
+                ok_all = False
+                ledger_append({"ts": time.strftime("%F %T"), "title": title,
+                               "how": "media-upload-failed", "part": i + 1})
+                ntfy("TFF GA: media upload failed",
+                     f"⚠️ 分片 {i+1} 上傳失敗（WAF 節流窗？）：《{title[:50]}》——"
+                     "本集不寫 done，下輪自動續傳", 4)
+                return False
+            media_first = media_first or fid
+            lrc_part = to_lrc(lines, s0, s0 + plen)
+            data = {"id": "", "title": full, "channelId": cid, "thumb": thumb,
+                    "media": fid, "voice": "", "textAudioMode": "standard",
+                    "podcastVoices": "", "podcastSpeakers": "", "lrc": lrc_part,
+                    "needProcessLrc": "true", "needKeepformat": "false",
+                    "reformatParagraph": "true", "splitLongSentence": "true",
+                    "needMachineTranslation": "false",
+                    "needAISubtitle": "false" if lrc_part else "true",
+                    "description": desc[:3000], "mediatype": "0", "intros": "",
+                    "istiming": "false", "timing": "", "html": "",
+                    "insertImage": "false", "mdChapterId": ""}
+            okp = False
+            for k in range(6):
                 try:
-                    parts_ledger_mark(e["guid"], full, cid)   # 即時落帳：kill 後可續傳不重傳
-                except Exception:
-                    pass
-                break
-            log(f"  create try{k}: {r.status_code} {(r.text or '')[:70]}")
-            time.sleep(60 if "处理程序" in (r.text or "") else 20 + 15 * k)
-        ok_all = ok_all and okp
-        log(f"  ✔ part {i+1}/{len(parts)} create={'OK' if okp else 'FAIL'}")
-    if ok_all and parts:
-        try:
-            os.remove(parts[0][0])
-        except Exception:
-            pass
+                    r = req("POST", f"{EUDIC}/ting/uploadprivatemedia", data=data,
+                            timeout=90)
+                except AuthError:
+                    raise
+                except Exception as ex:
+                    log(f"  create try{k}: net err {str(ex)[:70]}")
+                    time.sleep(20 + 15 * k)
+                    continue
+                if r.status_code == 200 and '"code":200' in (r.text or "").replace(" ", ""):
+                    okp = True
+                    try:
+                        parts_ledger_mark(e["guid"], full, cid)   # 即時落帳：kill 後可續傳不重傳
+                    except Exception:
+                        pass
+                    break
+                log(f"  create try{k}: {r.status_code} {(r.text or '')[:70]}")
+                time.sleep(60 if "处理程序" in (r.text or "") else 20 + 15 * k)
+            ok_all = ok_all and okp
+            log(f"  ✔ part {i+1}/{len(parts)} create={'OK' if okp else 'FAIL'}")
+    finally:
+        _cleanup_audio(key, br, parts)
     if dry:
         src = ("official 字幕檔" if official else
                f"podscripts {len(lines)} 句" if lines else "歐路 AI 字幕（政策）")
@@ -1585,7 +1609,7 @@ def sync_one(e, done, omap, dry=False):
              "🖼 封面：官方圖已套用\n"
              f"🎧 歐路 App → 聽力 → 頻道「{ch_name(*ch_range_for(num))}」", progress=True)
         time.sleep(3)
-        return False
+        return True
     if ok_all:
         done[e["guid"]] = {"title": full_title,
                            "at": time.strftime("%F %T"), "cid": cid,
@@ -1612,6 +1636,19 @@ def sync_one(e, done, omap, dry=False):
     return True
 
 
+def _record_run_uploads(delta):
+    """Accumulate uploaded episode count for the current workflow run_id."""
+    rid = os.environ.get("GITHUB_RUN_ID", "")
+    p = art_path("last_sync_meta.json")
+    cur = rj(p, {}) or {}
+    if cur.get("run_id") == rid and rid:
+        cur["uploaded"] = int(cur.get("uploaded") or 0) + int(delta)
+    else:
+        cur = {"run_id": rid, "uploaded": int(delta)}
+    cur["at"] = time.strftime("%F %T")
+    wj(p, cur)
+
+
 def job_sync(force="", dry=False, newest=False):
     items = rss_items()
     done = rj(art_path("done.json"), None)
@@ -1625,46 +1662,47 @@ def job_sync(force="", dry=False, newest=False):
             ntfy("TFF GA: seed suspects",
                  "首次部署種子完成；以下 RSS 集未能在頻道標題比對（請人工複核）：\n" +
                  "\n".join(t[:60] for t in suspect[:12]), prio=3)
-    items = rss_items()
-    try:
-        reconcile_done(done, items)
-    except Exception as ex:
-        log(f"reconcile skipped: {str(ex)[:100]}")
-    ct = rj(art_path("ct_cache.json"), {"ts": 0, "titles": []})
-    if time.time() - ct.get("ts", 0) > 1800:
-        arts = {}
-        for _a, _b, c in tfs_channels():
-            arts.update(list_articles(c))
-        ct = {"ts": time.time(), "titles": sorted(arts)}
-        wj(art_path("ct_cache.json"), ct)
-    have_norms = {norm_title(t) for t in ct["titles"]}
-    todo = []
+    pending_guids = [e for e in items if e["url"] and e["guid"] not in done]
+    if pending_guids and not force:
+        try:
+            reconcile_done(done, items)
+        except Exception as ex:
+            log(f"reconcile skipped: {str(ex)[:100]}")
+        pending_guids = [e for e in items if e["url"] and e["guid"] not in done]
     if force:
         todo = [e for e in items if force.lower() in e["title"].lower()]
+    elif not pending_guids:
+        todo = []
     else:
-        for e in items:
-            if not e["url"]:
-                continue
-            nt = norm_title(e["title"])
-            if e["guid"] in done or loose_hit(nt, have_norms):
-                continue
-            todo.append(e)
+        ct = rj(art_path("ct_cache.json"), {"ts": 0, "titles": []})
+        if time.time() - ct.get("ts", 0) > 1800:
+            arts = {}
+            for _a, _b, c in tfs_channels():
+                arts.update(list_articles(c))
+            ct = {"ts": time.time(), "titles": sorted(arts)}
+            wj(art_path("ct_cache.json"), ct)
+        have_norms = {norm_title(t) for t in ct["titles"]}
+        todo = [e for e in pending_guids
+                if not loose_hit(norm_title(e["title"]), have_norms)]
     if newest:
         todo.reverse()
     log(f"RSS {len(items)} ｜ done {len(done)} ｜ todo {len(todo)}")
-    omap = official_map()
-    slugs = None            # podscripts index — lazily fetched (legacy mode only)
-    rc = rj(art_path("rotate_cache.json"), {})
-    for e in todo:
-        try:
-            sync_one(e, done, omap, dry)
-        except Exception as ex:
-            log(f"  ✗ episode error (skip, retried next run): {str(ex)[:120]}")
-            ledger_append({"ts": time.strftime("%F %T"), "title": e["title"],
-                           "how": "episode-error", "err": str(ex)[:150]})
-            wj(art_path("done.json"), done)
-    wj(art_path("rotate_cache.json"), rc)
-    log("sync done")
+    uploaded = 0
+    if todo:
+        omap = official_map()
+        rc = rj(art_path("rotate_cache.json"), {})
+        for e in todo:
+            try:
+                if sync_one(e, done, omap, dry):
+                    uploaded += 1
+            except Exception as ex:
+                log(f"  ✗ episode error (skip, retried next run): {str(ex)[:120]}")
+                ledger_append({"ts": time.strftime("%F %T"), "title": e["title"],
+                               "how": "episode-error", "err": str(ex)[:150]})
+                wj(art_path("done.json"), done)
+        wj(art_path("rotate_cache.json"), rc)
+    _record_run_uploads(uploaded)
+    log(f"sync done (uploaded={uploaded})")
 
 
 def guard_inline(cid, title, lines, slug):
@@ -1952,6 +1990,11 @@ def job_bootstrap(limit=0, dry=False, reverse=False):
         done, suspect = seed_done()
         wj(art_path("done.json"), done)
         log(f"seed: {len(done)} episodes matched from channels ｜ suspect {len(suspect)}")
+    undone = [e for e in items if e["url"] and e["guid"] not in done]
+    if not undone:
+        log(f"bootstrap: 0 undone (done={len(done)}) — skip")
+        _record_run_uploads(0)
+        return
     omap = official_map()
     if os.environ.get("TFS_WORKER", "ga") == "box":
         # box fast-path: reconcile's 9-channel scan is GA's job; reverse-drain
@@ -1963,6 +2006,11 @@ def job_bootstrap(limit=0, dry=False, reverse=False):
         except Exception as ex:
             log(f"reconcile skipped: {str(ex)[:100]}")
     undone = [e for e in items if e["url"] and e["guid"] not in done]
+    if not undone:
+        log(f"bootstrap: 0 undone after reconcile (done={len(done)}) — skip")
+        _record_run_uploads(0)
+        return
+    done_before = len(done)
     if reverse:
         undone = list(reversed(undone))       # box drains from the newest side
     todo = undone[:batch]
@@ -2000,6 +2048,7 @@ def job_bootstrap(limit=0, dry=False, reverse=False):
             if time.time() - t0 > 4.9 * 3600:      # runner headroom
                 log(f"bootstrap time budget reached at {i+1}/{len(todo)}")
                 break
+        _record_run_uploads(max(0, len(done) - done_before))
         log(f"bootstrap pass done: done total {len(done)}")
     else:
         # ── ordered-parallel drain: episodes dispatched strictly in drain
@@ -2081,6 +2130,7 @@ def job_bootstrap(limit=0, dry=False, reverse=False):
                 log(f"  ↻ residual {len(still)}（下一輪最前重試，順序不變）: {still[:5]}")
         if not dry and cids:
             enforce_channel_order(cids)
+        _record_run_uploads(max(0, len(done) - done_before))
         log(f"bootstrap pass done: done total {len(done)}")
 
 
@@ -2182,7 +2232,7 @@ def job_rotate(shard="0/1", budget=None):
     log(f"rotate shard {n}/{m}: {len(titles)} titles ｜ budget {budget}s")
     t0 = time.time()
     done = 0
-    fid_by_key, shrunk = {}, {}
+    fid_by_key = {}
     dl_cache = os.path.join(BASE, "imgcache")
     os.makedirs(dl_cache, exist_ok=True)
     for t in titles:
@@ -2244,7 +2294,7 @@ def job_keepalive():
     lines = []
     if repo and tok:
         try:
-            for wf in ("sync.yml", "rotate.yml"):
+            for wf in ("sync.yml",):
                 r = requests.get(
                     f"https://api.github.com/repos/{repo}/actions/workflows/{wf}/runs"
                     f"?status=success&per_page=1",
@@ -2256,51 +2306,68 @@ def job_keepalive():
         except Exception as e:
             lines.append(f"gh api err: {str(e)[:50]}")
     body = (f"💓 keepalive {time.strftime('%F %T')} UTC\n"
-            f"engine=GitHub Actions（半永久，非沙盒）｜repo=tfs-sync\n" + "\n".join(lines) +
+            f"engine=GitHub Actions（半永久，非沙盒）｜repo=tf-engine\n" + "\n".join(lines) +
             "\n（靜音訊號：沒收到＝引擎停了 → 回對話找 agent）")
     ntfy("TFF GA: keepalive", body, prio=1)
     log("keepalive sent")
 
 
 # ─────────────────────────── job: audit ───────────────────────────
+def _scan_channel_live(cid, max_pages=50):
+    """Paginate sortby=0 across the whole channel → [(title, mid, no_cover)]."""
+    out, seen = [], set()
+    for pg in range(max_pages):
+        r = req("GET", f"{EUDIC}/ting/GetPrivateMedias"
+                       f"?sortby=0&page={pg}&channelId={cid}", timeout=45)
+        boxes = re.split(r'<div class="dragBox">', r.text or "")[1:]
+        if not boxes:
+            break
+        for x in boxes:
+            tm = re.search(r'rl-title"[^>]*title="([^"]*)"', x)
+            mid = re.search(r'media_id"[^>]*data="([^"]+)"', x)
+            if not (tm and mid) or mid.group(1) in seen:
+                continue
+            seen.add(mid.group(1))
+            z = re.search(r'class="img-zlg"[^>]*src="([^"]*)"', x)
+            nocov = bool(z and ("media_default.png" in z.group(1) or "default.png" in z.group(1))) \
+                or ("no-cover" in x)
+            out.append((html.unescape(tm.group(1)), mid.group(1), nocov))
+        time.sleep(0.3)
+    return out
+
+
 def job_audit(limit=0):
-    rc = rj(art_path("rotate_cache.json"), {})
-    if not rc:
-        log("rotate_cache missing — run bootstrap first")
-        return
-    n = {"checked": 0, "lrc_drift": [], "visible_ts": [], "no_desc": [],
-         "no_cover": [], "missing": []}
-    # cover truth = listing img-zlg (edit-page thumb_fid is unreliable)
-    nocover = set()
-    try:
-        for _a, _b, c in tfs_channels():
-            r = req("GET", f"{EUDIC}/ting/GetPrivateMedias"
-                           f"?sortby=0&page=0&channelId={c}", timeout=45)
-            for x in re.split(r'<div class="dragBox">', r.text or "")[1:]:
-                mid = re.search(r'media_id"[^>]*data="([^"]+)"', x)
-                z = re.search(r'class="img-zlg"[^>]*src="([^"]*)"', x)
-                if mid and z and "media_default.png" in z.group(1):
-                    nocover.add(mid.group(1))
-    except Exception as ex:
-        log(f"cover scan skipped: {str(ex)[:80]}")
+    """Live full-channel fidelity audit across all TFS channels (no rotate_cache dependency)."""
+    rc = rj(art_path("rotate_cache.json"), {}) or {}
+    n = {"checked": 0, "total_live": 0, "channels": {}, "lrc_drift": [],
+         "visible_ts": [], "no_desc": [], "no_cover": [], "missing": []}
+    live_rows = []
+    for a_, b_, c in tfs_channels():
+        label = ch_name(a_, b_)
+        rows = _scan_channel_live(c)
+        n["channels"][label] = len(rows)
+        for title, mid, nocov in rows:
+            if nocov:
+                n["no_cover"].append({"channel": label, "title": title})
+            live_rows.append((label, c, title, mid))
+    n["total_live"] = len(live_rows)
+    log(f"audit live scan: {len(n['channels'])} channels, total={n['total_live']}, no_cover={len(n['no_cover'])}")
+
     t0 = time.time()
     budget = 2700
-    for i, (title, rec) in enumerate(sorted(rc.items())):
+    for i, (label, cid, title, mid) in enumerate(live_rows):
         if limit and i >= limit:
             break
         if time.time() - t0 > budget:
             log("audit budget reached")
             break
-        mid = rec.get("mid")
-        if not mid:
-            continue
-        cid = rec.get("cid") or cid_for(ep_num(title) or 1)
         stt, txt = get_edit_page(cid, mid)
         if stt != 200 or not txt or len(txt) < 3000:
-            n["missing"].append(title)
+            n["missing"].append(f"[{label}] {title}")
             continue
         info = parse_edit_page(txt)
         n["checked"] += 1
+        rec = rc.get(title) or {}
         want = len(lrc_sentences(rec.get("lrc", "")))
         got = len(lrc_sentences(info["lrc"]))
         if want >= 5 and got == 0:
@@ -2308,30 +2375,28 @@ def job_audit(limit=0):
             time.sleep(15)
             stt, txt = get_edit_page(cid, mid)
             info = parse_edit_page(txt) if stt == 200 and txt else {}
-            got = len(lrc_sentences(info["lrc"]))
+            got = len(lrc_sentences(info.get("lrc", "")))
         if want >= 5 and abs(got - want) / max(want, 1) > 0.05:
             n["lrc_drift"].append({"title": title, "want": want, "got": got})
-        bad = [b for b in lrc_sentences(info["lrc"])[:200] if FINE_TS.match(b)]
+        bad = [b for b in lrc_sentences(info.get("lrc", ""))[:200] if FINE_TS.match(b)]
         if bad:
             n["visible_ts"].append({"title": title, "lines": bad[:3]})
-        if MARK not in info["desc"]:
+        if MARK not in (info.get("desc") or ""):
             n["no_desc"].append(title)
-        if mid in nocover:
-            n["no_cover"].append(title)
         time.sleep(0.3)
     bad = sum(len(v) for v in (n["lrc_drift"], n["visible_ts"],
                                n["no_desc"], n["no_cover"], n["missing"]))
     body = (f"🔬 每月漂移稽核 {time.strftime('%F %T')}\n"
-            f"檢查 {n['checked']}/{len(rc)}｜LRC 漂移 {len(n['lrc_drift'])}"
-            f"｜可見時間戳 {len(n['visible_ts'])}｜缺導讀 {len(n['no_desc'])}"
-            f"｜缺封面 {len(n['no_cover'])}｜缺 {len(n['missing'])}\n"
+            f"活體 {len(n['channels'])} 頻道共 {n['total_live']} 篇｜深檢 {n['checked']}"
+            f"｜LRC 漂移 {len(n['lrc_drift'])}｜可見時間戳 {len(n['visible_ts'])}"
+            f"｜缺導讀 {len(n['no_desc'])}｜缺封面 {len(n['no_cover'])}｜缺 {len(n['missing'])}\n"
             + ("✅ 全綠——頻道忠實度驗證通過。" if not bad else
                "⚠️ 有偏差——回對話請 agent 處理：" +
                json.dumps({k: v[:3] for k, v in n.items()
                            if isinstance(v, list) and v}, ensure_ascii=False)[:400]))
     ntfy("TFF GA: audit", body, prio=4 if bad else 3)
     wj(art_path("audit.json"), n)
-    log(f"audit done: checked={n['checked']} bad={bad}")
+    log(f"audit done: checked={n['checked']}/{n['total_live']} bad={bad}")
 
 
 # ─────────────────────────── CLI ───────────────────────────

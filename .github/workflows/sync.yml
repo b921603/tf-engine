@@ -25,18 +25,38 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: enable BBR (counters lossy-path throughput collapse; measured 24x)
         run: |
           sudo modprobe tcp_bbr || true
           sudo sysctl -w net.core.default_qdisc=fq || true
           sudo sysctl -w net.ipv4.tcp_congestion_control=bbr || true
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
+      - name: import smoke test (fail fast on name/syntax breaks)
+        env:                      # dummy: import-time presence check only — no secrets, no network
+          EUDIC_COOKIE: "smoke=dummy"
+          EUDIC_USER: smoke
+          EUDIC_PASS: smoke
+        run: |
+          python3 -m pip install pyflakes -q
+          if python3 -m pyflakes tfs_engine.py | grep -q "undefined name"; then
+            python3 -m pyflakes tfs_engine.py | grep "undefined name"
+            echo "undefined name(s) found — NameError-class mine defused pre-run"
+            exit 1
+          fi
+          echo "pyflakes OK: no undefined names"
+          python3 -c "
+          import tfs_engine
+          print('smoke OK: module imports clean')"
+          python3 -c "
+          import tfs_engine as T
+          assert callable(T.ff_bootstrap) and callable(T.post_article)
+          print('smoke OK: entrypoints present')"
       - name: restore state (done/ledger/rotate_cache/…)
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: state
           key: tff-state-${{ github.run_id }}
@@ -70,26 +90,6 @@ jobs:
           TFS_BASE: ${{ github.workspace }}/state
           TFS_BOOTSTRAP_BATCH: ${{ inputs.batch || '15' }}
         run: python3 tfs_engine.py bootstrap --limit "${TFS_BOOTSTRAP_BATCH:-15}"
-      - name: import smoke test (fail fast on name/syntax breaks)
-        env:                      # dummy: import-time presence check only — no secrets, no network
-          EUDIC_COOKIE: "smoke=dummy"
-          EUDIC_USER: smoke
-          EUDIC_PASS: smoke
-        run: |
-          python3 -m pip install pyflakes -q
-          if python3 -m pyflakes tfs_engine.py | grep -q "undefined name"; then
-            python3 -m pyflakes tfs_engine.py | grep "undefined name"
-            echo "undefined name(s) found — NameError-class mine defused pre-run"
-            exit 1
-          fi
-          echo "pyflakes OK: no undefined names"
-          python3 -c "
-          import tfs_engine
-          print('smoke OK: module imports clean')"
-          python3 -c "
-          import tfs_engine as T
-          assert callable(T.ff_bootstrap) and callable(T.post_article)
-          print('smoke OK: entrypoints present')"
       - name: run sync (new episodes)
         env:
           EUDIC_COOKIE: ${{ secrets.EUDIC_COOKIE }}
@@ -111,16 +111,38 @@ jobs:
           else
             python3 tfs_engine.py sync --newest
           fi
-      - name: display order fix (post-sync, all populated channels)
+      - name: display order fix (post-sync, only when episodes uploaded)
         if: always()
         env:
           EUDIC_COOKIE: ${{ secrets.EUDIC_COOKIE }}
+          EUDIC_USER: ${{ secrets.EUDIC_USER }}
+          EUDIC_PASS: ${{ secrets.EUDIC_PASS }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          TFS_BASE: ${{ github.workspace }}/state
+          TFS_FORCE_ORDER: ${{ inputs.force != '' && '1' || '' }}
         run: |
           python3 - <<'PY'
-          import tfs_engine as t
-          t.enforce_channel_order([c for _a, _b, c in t.tfs_channels()])
-          t.fix_hidden([c for _a, _b, c in t.tfs_channels()])
-          t.enforce_group_order()
+          import os, tfs_engine as t
+          meta = t.rj(t.art_path("last_sync_meta.json"), {}) or {}
+          rid = os.environ.get("GITHUB_RUN_ID", "")
+          uploaded = int(meta.get("uploaded") or 0) if (not rid or meta.get("run_id") == rid) else 0
+          if uploaded == 0 and os.environ.get("TFS_FORCE_ORDER") != "1":
+              t.log("display order fix: 0 episodes uploaded this run — skip 9-channel scan")
+              raise SystemExit(0)
+          try:
+              cids = [c for _a, _b, c in t.tfs_channels()]
+              t.enforce_channel_order(cids)
+              t.fix_hidden(cids)
+              t.enforce_group_order()
+          except t.AuthError:
+              if t.auto_relogin():
+                  cids = [c for _a, _b, c in t.tfs_channels()]
+                  t.enforce_channel_order(cids)
+                  t.fix_hidden(cids)
+                  t.enforce_group_order()
+              else:
+                  raise
           PY
       - name: finish AI subtitles (subsync finishing queue)
         if: always()
@@ -137,9 +159,12 @@ jobs:
           TFS_GOV_MAX: "3"
           TFS_BASE: ${{ github.workspace }}/state
         run: python3 tfs_engine.py subsync
+      - name: purge legacy state/audio before cache save
+        if: always()
+        run: rm -rf state/audio
       - name: save state
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: state
           key: tff-state-${{ github.run_id }}
@@ -179,7 +204,7 @@ jobs:
           msg = {"topic": os.environ["NTFY_TOPIC"], "title": "TFF GA: sync failed",
                  "priority": 4, "tags": ["rotating_light"],
                  "message": ("GitHub Actions sync 失敗（run " + rid + "）。\n" +
-                             "查日誌：https://github.com/b921603/tf-engine/actions/run/" + rid +
+                             "查日誌：https://github.com/b921603/tf-engine/actions/runs/" + rid +
                              "\n常見原因：cookie 過期（同時會發 TFF GA: cookie expired）或上傳鏈路異常。")}
           requests.post("https://ntfy.sh/", data=json.dumps(msg), timeout=20)
           PY

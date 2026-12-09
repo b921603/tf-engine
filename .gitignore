@@ -2,3 +2,6 @@ state/
 rotstate/
 __pycache__/
 *.pyc
+*.mp3
+*Token*.txt
+.env

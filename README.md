@@ -1,51 +1,59 @@
-# tff-sync — The Tim Ferriss Show → 歐路每日英語聽力（半永久管線）
+# The Tim Ferriss Show → Eudic Auto-Sync Engine (`tf-engine`)
 
-官方 RSS 全量 893 集（2014-04-18 → 今日）→ 歐路「聽力 → 我的頻道」九個分頻道，
-AI 逐字稿字幕＋本集導讀＋官方逐集封面＋每小時輪換守恆。與 `htf-sync` 同構（BBR、
-帳密自動重登、ntfy 兩軌告警），字幕政策為 **歐路 AI 字幕優先**（官方逐字稿存在時可核對，
-不強求）。
+**高忠實度多頻道 Podcast 自動搬運與跨倉去重巡檢引擎（GitHub Actions 免費 Runner 版）**
 
-## 頻道規劃
+持續追蹤 *The Tim Ferriss Show* 官方 RSS（`https://rss.art19.com/tim-ferriss-show`），以每 100 集為一個區段頻道自動歸檔（目前 9 頻道 `#001-100` … `#801-900`，896+ 集／1,930+ 篇分片），並承擔跨倉重複分片巡刪（`dedup-patrol`）與 `pit-status/1` 協議回報。
 
-`The Tim Ferriss Show #001-100` … `#801-900`（依集數自動建立；`python3 tfs_engine.py channels --ensure`）
-集號解析支援 `#889:` / `Ep 20:` / `Episode 1:` / `Ep. 10:` / `Lucky #888`。無編號特別篇按發布日期插入：落在 #N 與 #M 之間 → 歸 #N 所在區間頻道（早於 ep1 → `#001-100`）。
+---
 
-## 子命令（九）
+## 設計目的與不可動搖不變式
 
-auth / sync / bootstrap / rotate / keepalive / audit / subsync / login / channels
+1. **多頻道區段架構（存量 `main` 帳號）**：
+   - 每 100 集自動歸入對應區段頻道 `The Tim Ferriss Show #001-100` … `#801-900`，並綁入歐路分組 `Tim Ferriss Show`（最新區段置頂、頻道內最新集置頂、單集分片正序 `1/n → n/n`）。
+2. **誠實記帳（絕不偽造遺失集數）**：
+   - 官方已永久下架且無音檔之集數（如 `#519 Françoise Bourzat`，記於 `recovered/audio_lost.json`）誠實排除不偽造；`pit_report.py` 以 `recovered/tfs_catalog.json ∪ live RSS` 計算分母並僅扣除目錄內遺失條目，確保 `#890+` 新集納管且 `completion <= 1.0`。
+3. **16 kbps 單聲道全鏈一致與快取衛生**：
+   - `TFS_AUDIO_BITRATE=16k` 同時生效於主轉檔與 >60 分鐘分段；所有音訊暫存改放 `/tmp/tfs_audio` 並在每集結束後刪除主檔與全部分段，不進 `state/` 快取。
+4. **零上傳快速跳過**：
+   - 當所有 RSS 集均已在 `done.json` 時，`bootstrap`、`reconcile_done`、`ct_cache` 與 `display order fix` 均直接跳過 9 頻道全掃，大幅降低 Runner 時長與 WAF 壓力。
+5. **跨倉槽位協作與去重**：
+   - 內含與 `routines/podcast/eudic_slots.py`、`htf-engine/eudic_slots.py` 同步的 `eudic_slots.py`；純編輯 POST 不佔用 600s 音訊轉碼槽位。
+   - `dedup_patrol.py` 依 delta-guard + Layer-3 範圍縮窄巡刪同名重複分片，並動態讀取 `routines` 活躍節目清單（略過非 `main` 帳號頻道）。
 
-- **bootstrap**：積壓全集最舊優先逐集搬運（`--limit N`；每集下載→32k mono→≤60min 分片→建文→AI 字幕→高亮→導讀）
-- **sync**：RSS diff 抓新集（`--newest`；`--force <kw>` 為受控重試）
-- **subsync**：AI 字幕 finishing queue（小時任務收尾：輪詢→導讀→高亮→註冊輪換）
-- **rotate**：2 分片 LRU 重 POST（新鮮 fid 防封面 GC；`TFS_ROT_BOOTSTRAP_LIMIT` 增量回填）
-- **audit**：每月漂移稽核（LRC 漂移/可見時間戳/缺導讀/缺封面）
-- **login**：手動帳密重登→自我更新 secret（auto_relogin 亦會自動執行）
-- **channels**：`--ensure` 建齊頻道；`--dry-run` 預演
+---
 
-## GA Workflows
+## Workflows
 
-| workflow | 排程 | 內容 |
+| Workflow | 觸發方式 | 說明 |
 |---|---|---|
-| tff-sync | `:27` 每小時 | channels ensure → bootstrap（batch 15）→ sync（新集）→ subsync |
-| tff-rotate | `:41` 每小時 | 2 分片輪換守恆（BBR） |
-| tff-keepalive | `37 */6` | 靜默心跳＋防 60 天停用 |
-| tff-audit | 每月 2 日 05:03 | 全頻道忠實度稽核 |
-| tff-probe / tff-login | 手動 | 診斷 / 重登 |
+| `tff-sync` (`.github/workflows/sync.yml`) | 每小時 `:27` / `:57` + 手動 | TCP BBR → fail-fast pyflakes/import smoke → 頻道檢查 → `bootstrap` → `sync --newest` → 有上傳才跑順序修復 → `subsync` AI 字幕收尾 → 清除 `state/audio` → `pit_report.py` → commit `trail/`。 |
+| `dedup-patrol` (`.github/workflows/dedup.yml`) | 每 6 小時 + `tff-sync`/`tff-keepalive` 完成後 + 手動 | delta-guard 驅動的同名重複分片巡刪（TFF + `routines` 主帳活躍頻道）。 |
+| `tff-audit` (`.github/workflows/audit.yml`) | 每月 2 日 `05:03 UTC` + 手動 | 直接全分頁掃描全部 TFF 頻道活體清單與編輯頁，稽核封面、導讀、可見時間戳與 LRC 漂移。 |
+| `tff-keepalive` (`.github/workflows/keepalive.yml`) | 每 6 小時 + 手動 | 心跳 commit ＋靜音 ntfy 存活回報。 |
+| `tff-login` (`.github/workflows/login.yml`) | 手動 | 帳密重登並加密更新 `EUDIC_COOKIE` Secret。 |
+| `tff-probe` (`.github/workflows/probe.yml`) | 手動 | 驗證 auth 與頻道清單。 |
+| `tff-rotate` (`.github/workflows/rotate.yml`) | 僅手動（已停排程） | 早期封面輪換安全閥；2026-12 實測封面已持久留存，已停排程以消除 40 分鐘逾時與槽位飢餓。 |
 
-ntfy 前綴 `TFF GA:`（與 `HTF GA:`／`HTF box` 共用 topic，分頻道不互擾）。
+---
 
-## 已下架集政策
+## Secrets 契約
 
-資料廣度優先：已下架集以 Wayback/舊 feed/第三方索引回收 metadata（`recovered/`）。
-**#519（Françoise Bourzat, 2021-06-23）**：發佈方 2021 年撤回，Art19 CDN 404、Apple 0 筆、
-第三方僅 5 分鐘摘要——音檔永久消失，引擎以 `recovered/audio_lost.json` 誠實跳過（不偽造），
-metadata＋存檔頁面已保全於 `recovered/`。
+| Secret | 必要性 | 用途 |
+|---|---|---|
+| `EUDIC_COOKIE` | 必要 | `my.eudic.net` 登入 Cookie（失效時自動重登並寫回）。 |
+| `EUDIC_USER` / `EUDIC_PASS` | 必要 | 自動重登與 `tff-login` 憑證。 |
+| `GH_PAT` | 必要 | 寫回 `EUDIC_COOKIE`、`eudic_slots` 協調、`dedup_patrol.py` 跨倉讀取 `routines` 狀態。 |
+| `NTFY_TOPIC` | 建議 | 失敗告警、去重／稽核報告與靜音 keepalive。 |
+| `NTFY_PROGRESS_TOPIC` | 可選 | 新集同步與 AI 字幕完成進度通知。 |
 
-## Secrets（五件套）
+---
 
-EUDIC_COOKIE / EUDIC_USER / EUDIC_PASS / GH_PAT / NTFY_TOPIC
+## 本機檢查
 
-## 狀態與快取
+```bash
+python3 -m pyflakes tfs_engine.py dedup_patrol.py pit_report.py eudic_slots.py
+EUDIC_COOKIE="smoke=dummy" python3 -c "import tfs_engine as T; assert callable(T.ff_bootstrap) and callable(T.post_article)"
+python3 pit_report.py
+```
 
-GA Actions cache `tff-state-*`（done.json / sync_ledger / rotate_cache / ct_cache）＋
-`tff-rot-{shard}-*`（LRU）。ledger 公開 trail 由 keepalive/sync commit。
+更多架構與設計脈絡見 `docs/DESIGN.md` 與中樞倉 [`routines/MECHANISMS.md`](https://github.com/b921603/routines/blob/main/MECHANISMS.md)。

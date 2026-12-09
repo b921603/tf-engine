@@ -1,10 +1,8 @@
 name: tff-rotate
-# Hourly LRU re-POST (2 shards) — defeats the platform's fid GC +
-# render-cache expiry. Re-POSTs articles with cached byte-identical
-# lrc/desc/intros + a freshly uploaded official cover fid.
+# Manual-only safety valve (scheduled cron disabled 2026-12-09: empirical live
+# probe confirmed unrotated covers persist intact 23+ days; cover-only POSTs
+# are decoupled from 600s eudic_slots claims, eliminating 40m timeouts).
 on:
-  schedule:
-    - cron: "41 * * * *"
   workflow_dispatch:
 permissions:
   contents: read
@@ -20,24 +18,24 @@ jobs:
       group: tff-rot-${{ matrix.shard }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: enable BBR
         run: |
           sudo modprobe tcp_bbr || true
           sudo sysctl -w net.core.default_qdisc=fq || true
           sudo sysctl -w net.ipv4.tcp_congestion_control=bbr || true
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - name: restore rotate cache (written by tff-sync)
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: state
           key: tff-state-ro-${{ github.run_id }}
           restore-keys: tff-state-
       - name: restore per-shard LRU state
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: rotstate
           key: tff-rot-${{ matrix.shard }}-${{ github.run_id }}
@@ -54,7 +52,7 @@ jobs:
         run: python3 tfs_engine.py rotate --shard ${{ matrix.shard }}/2 --budget 1400
       - name: save per-shard state
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: rotstate
           key: tff-rot-${{ matrix.shard }}-${{ github.run_id }}

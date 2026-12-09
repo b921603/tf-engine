@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from collections import defaultdict
 
 import requests
-from tfs_engine import (SES, req, raw_list, norm_title, tfs_channels,
+from tfs_engine import (req, raw_list, norm_title, tfs_channels,
                         auto_relogin, art_path, rj, wj, log, ntfy, GAP)
 
 MAX_DEL = 60                       # 單輪刪除上限（防爆量／防 bug 擴散）
@@ -72,7 +72,6 @@ def delete_media(mid):
 # 層④canary 語義：無上傳卻見重複＝異常信號（外部寫入/bug）→report["anomaly"]
 # 層⑤週期後備：每 7 天強制全量清點（防 baseline 漂移）
 BASELINE = art_path("dedup_baseline.json").replace("state/", "trail/")   # trail/ 才入 repo（state/done.json 不入 repo 同款教訓——baseline 必須跨 run 存活）
-OB_LEDGER_API = ("https://api.github.com/repos/b921603/routines/contents/"                 "trail/done_ob.json")
 
 
 def _latest(recs, key):
@@ -103,65 +102,94 @@ def tff_latest_and_cids():
     return latest, cids
 
 
-def ob_latest():
-    """routines repo 的 ob 帳本最新 ts（跨 repo：GH_PAT）。讀不到→None（fail-safe＝全掃）。"""
+ROUTINES_API = "https://api.github.com/repos/b921603/routines/contents"
+OB_LEDGER_API = f"{ROUTINES_API}/trail/done_ob.json"
+OB_PIT_API = f"{ROUTINES_API}/trail/ob-pit.json"
+OB_CHANNELS_API = f"{ROUTINES_API}/trail/ob_channels.json"
+POLICIES_API = f"{ROUTINES_API}/policies/policies.json"
+ACCOUNTS_API = f"{ROUTINES_API}/state/channel_accounts.json"
+
+
+def _gh_json(url):
+    """Fetch JSON from routines via GitHub Contents API (uses GH_PAT when set)."""
     pat = os.environ.get("GH_PAT", "")
-    if not pat:
-        return None
+    h = {"Accept": "application/vnd.github+json"}
+    if pat:
+        h["Authorization"] = "Bearer " + pat
     try:
-        h = {"Authorization": "Bearer " + pat}
-        r = requests.get(OB_LEDGER_API, headers=h, timeout=30)
+        r = requests.get(url, headers=h, timeout=30)
         if r.status_code != 200:
             return None
         import base64 as _b
         raw = _b.b64decode(r.json().get("content", "")).decode("utf-8", "ignore")
-        return _latest(json.loads(raw), "at")
-    except Exception as ex:
-        log(f"  ob ledger fetch err: {str(ex)[:60]}")
+        return json.loads(raw or "null")
+    except Exception:
         return None
 
 
-OB_PIT_API = ("https://api.github.com/repos/b921603/routines/contents/"
-              "trail/ob-pit.json")            # drain 未竟旗標（status=in_progress）
-OB_CHANNELS_API = ("https://api.github.com/repos/b921603/routines/contents/"
-                   "trail/ob_channels.json")
+def channel_account_map():
+    """Return {cid: acct} from routines/state/channel_accounts.json (empty on failure)."""
+    st = _gh_json(ACCOUNTS_API)
+    if not isinstance(st, dict):
+        return {}
+    return {cid: (info.get("acct") or "main")
+            for cid, info in (st.get("channels") or {}).items()
+            if isinstance(info, dict)}
+
+
+def routines_show_channels():
+    """Dynamically discover all active routines show channels (ob + onboarded pits).
+    Filters out channels belonging to non-main accounts (dedup runs under main creds)."""
+    acct_map = channel_account_map()
+    families = []
+    pol = _gh_json(POLICIES_API)
+    if isinstance(pol, dict):
+        for p in ((pol.get("pipeline") or {}).get("pits") or []):
+            fam = p.get("family")
+            if not fam or fam in ("tff", "htf") or p.get("status") == "paused":
+                continue
+            families.append(fam)
+    if "ob" not in families:
+        families.insert(0, "ob")
+
+    cids, seen = [], set()
+    skipped_non_main = []
+    for fam in families:
+        data = _gh_json(f"{ROUTINES_API}/trail/{fam}_channels.json")
+        if not isinstance(data, list):
+            continue
+        for x in data:
+            cid = x.get("cid") if isinstance(x, dict) else None
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            acct = acct_map.get(cid, "main")
+            if acct != "main":
+                skipped_non_main.append((fam, cid[:8], acct))
+                continue
+            cids.append(cid)
+    if skipped_non_main:
+        log(f"  dedup: skipping non-main account channels (main session only): {skipped_non_main}")
+    return cids or [c for c in EXTRA_CIDS if acct_map.get(c, "main") == "main"]
+
+
+def ob_latest():
+    """routines repo 的 ob 帳本最新 ts（跨 repo：GH_PAT）。讀不到→None（fail-safe＝全掃）。"""
+    data = _gh_json(OB_LEDGER_API)
+    if not isinstance(data, dict):
+        return None
+    return _latest(data, "at")
 
 
 def ob_pit_in_progress():
     """routines 的 ob-pit.json status==in_progress？讀不到→False（保守不強掃）。"""
-    pat = os.environ.get("GH_PAT", "")
-    if not pat:
-        return False
-    try:
-        h = {"Authorization": "Bearer " + pat}
-        r = requests.get(OB_PIT_API, headers=h, timeout=30)
-        if r.status_code != 200:
-            return False
-        import base64 as _b
-        pj = json.loads(_b.b64decode(r.json().get("content", "")).decode("utf-8", "ignore"))
-        return pj.get("status") == "in_progress"
-    except Exception:
-        return False
+    pj = _gh_json(OB_PIT_API)
+    return isinstance(pj, dict) and pj.get("status") == "in_progress"
 
 
 def ob_channels():
-    """routines 頻道登記簿（跨 repo：GH_PAT）→ [cid]；讀不到→fallback EXTRA_CIDS。
-    輪轉開新頻後 dedup 自動跟進（11-26 用戶裁定：每 100 集開新頻）。"""
-    pat = os.environ.get("GH_PAT", "")
-    if not pat:
-        return EXTRA_CIDS
-    try:
-        h = {"Authorization": "Bearer " + pat}
-        r = requests.get(OB_CHANNELS_API, headers=h, timeout=30)
-        if r.status_code != 200:
-            return EXTRA_CIDS
-        import base64 as _b
-        raw = _b.b64decode(r.json().get("content", "")).decode("utf-8", "ignore")
-        cids = [x.get("cid") for x in json.loads(raw or "[]") if x.get("cid")]
-        return cids or EXTRA_CIDS
-    except Exception as ex:
-        log(f"  ob channels fetch err: {str(ex)[:60]}")
-        return EXTRA_CIDS
+    """Active routines show channels (backwards-compatible wrapper)."""
+    return routines_show_channels()
 
 
 _BASE = {}
@@ -232,12 +260,10 @@ def patrol():
         log("dedup: delta 來源無可掃頻道——退場")
         return
     log(f"掃描範圍：{len(chans)} 頻道（層③縮窄）")
-    mids_kept, n_done = canonical_mids()
-    log(f"dedup patrol: delete_mode={DELETE_MODE} ｜ done={n_done} ｜ canonical mids={len(mids_kept)}")
-    obc = ob_channels()
-    chans = tfs_channels() + [(0, 0, c) for c in obc]
+    ob_set = set(ob_channels())
+    obc = [c for _, _, c in chans if c in ob_set]
     if EXTRA_CIDS or obc:
-        log(f"dedup extra channels: {[c[:8] for c in EXTRA_CIDS]}（帳本正主僅覆蓋 TFF——extra 頻道保留首筆策略）")
+        log(f"dedup extra channels: {[c[:8] for c in obc]}（帳本正主僅覆蓋 TFF——extra 頻道保留首筆策略）")
     report = {"at": time.strftime("%F %T"), "mode": "delete" if DELETE_MODE else "dry",
               "channels": [], "deleted": 0, "deleted_list": [],
               "skipped": [], "remaining_dups": {}}
