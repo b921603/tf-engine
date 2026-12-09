@@ -1497,8 +1497,10 @@ def sync_one(e, done, omap, dry=False):
                     f"lrc={len(lines)}句 ｜ desc={len(desc)}字 ｜ title={full[:60]}"
                     f" ｜ cid={cid}")
                 continue
+            with open(pf, "rb") as _pf:
+                media_bytes = _pf.read()
             fid = eudic_upload("media", f"{key}_{i+1}.mp3",
-                               open(pf, "rb").read(), "audio/mpeg")
+                               media_bytes, "audio/mpeg")
             if not fid:
                 ok_all = False
                 ledger_append({"ts": time.strftime("%F %T"), "title": title,
@@ -1519,26 +1521,40 @@ def sync_one(e, done, omap, dry=False):
                     "description": desc[:3000], "mediatype": "0", "intros": "",
                     "istiming": "false", "timing": "", "html": "",
                     "insertImage": "false", "mdChapterId": ""}
-            okp = False
-            for k in range(6):
+            pat = os.environ.get("GH_PAT", "")
+            sid = None
+            if eudic_slots and pat:
                 try:
-                    r = req("POST", f"{EUDIC}/ting/uploadprivatemedia", data=data,
-                            timeout=90)
-                except AuthError:
-                    raise
-                except Exception as ex:
-                    log(f"  create try{k}: net err {str(ex)[:70]}")
-                    time.sleep(20 + 15 * k)
-                    continue
-                if r.status_code == 200 and '"code":200' in (r.text or "").replace(" ", ""):
-                    okp = True
+                    sid = eudic_slots.claim("tff", fid, pat, wait_min=6, ttl=300, log=log)
+                except Exception:
+                    sid = None
+            okp = False
+            try:
+                for k in range(6):
                     try:
-                        parts_ledger_mark(e["guid"], full, cid)   # 即時落帳：kill 後可續傳不重傳
+                        r = req("POST", f"{EUDIC}/ting/uploadprivatemedia", data=data,
+                                timeout=90)
+                    except AuthError:
+                        raise
+                    except Exception as ex:
+                        log(f"  create try{k}: net err {str(ex)[:70]}")
+                        time.sleep(20 + 15 * k)
+                        continue
+                    if r.status_code == 200 and '"code":200' in (r.text or "").replace(" ", ""):
+                        okp = True
+                        try:
+                            parts_ledger_mark(e["guid"], full, cid)   # 即時落帳：kill 後可續傳不重傳
+                        except Exception:
+                            pass
+                        break
+                    log(f"  create try{k}: {r.status_code} {(r.text or '')[:70]}")
+                    time.sleep(60 if "处理程序" in (r.text or "") else 20 + 15 * k)
+            finally:
+                if sid and not okp and pat:
+                    try:
+                        eudic_slots.release("tff", sid, pat, log=log)
                     except Exception:
                         pass
-                    break
-                log(f"  create try{k}: {r.status_code} {(r.text or '')[:70]}")
-                time.sleep(60 if "处理程序" in (r.text or "") else 20 + 15 * k)
             ok_all = ok_all and okp
             log(f"  ✔ part {i+1}/{len(parts)} create={'OK' if okp else 'FAIL'}")
     finally:
@@ -1632,6 +1648,8 @@ def sync_one(e, done, omap, dry=False):
                        "how": "create-failed"})
         ntfy("TFF GA: create failed", f"⚠️ 建文章未完成：《{title[:60]}》"
              "（部分段落失敗）——將於下一輪由頻道清單複核", 4)
+        time.sleep(3)
+        return False
     time.sleep(3)
     return True
 
@@ -1690,7 +1708,6 @@ def job_sync(force="", dry=False, newest=False):
     uploaded = 0
     if todo:
         omap = official_map()
-        rc = rj(art_path("rotate_cache.json"), {})
         for e in todo:
             try:
                 if sync_one(e, done, omap, dry):
@@ -1700,7 +1717,6 @@ def job_sync(force="", dry=False, newest=False):
                 ledger_append({"ts": time.strftime("%F %T"), "title": e["title"],
                                "how": "episode-error", "err": str(ex)[:150]})
                 wj(art_path("done.json"), done)
-        wj(art_path("rotate_cache.json"), rc)
     _record_run_uploads(uploaded)
     log(f"sync done (uploaded={uploaded})")
 

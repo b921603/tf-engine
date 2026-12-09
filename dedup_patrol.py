@@ -240,8 +240,10 @@ def patrol():
     mids_kept, n_done = canonical_mids()
     log(f"dedup patrol: delete_mode={DELETE_MODE} ｜ done={n_done} ｜ canonical mids={len(mids_kept)}")
     chans = []
+    obc_all = None
     if d["full"]:
-        chans = tfs_channels() + [(0, 0, c) for c in ob_channels()]
+        obc_all = ob_channels()
+        chans = tfs_channels() + [(0, 0, c) for c in obc_all]
         _BASE["last_full"] = time.strftime("%F %T")
     else:
         if d["tff_delta"]:
@@ -253,14 +255,15 @@ def patrol():
             if not touched:
                 log("  tff delta 但 parts ledger 無 cid 映射→全 TFF 範圍掃描")
         if d["ob_delta"]:
-            chans += [(0, 0, c) for c in ob_channels()]
+            obc_all = ob_channels()
+            chans += [(0, 0, c) for c in obc_all]
     if not chans:
         _BASE["checked_at"] = time.strftime("%F %T")
         wj(BASELINE, _BASE)
         log("dedup: delta 來源無可掃頻道——退場")
         return
     log(f"掃描範圍：{len(chans)} 頻道（層③縮窄）")
-    ob_set = set(ob_channels())
+    ob_set = set(obc_all if obc_all is not None else ob_channels())
     obc = [c for _, _, c in chans if c in ob_set]
     if EXTRA_CIDS or obc:
         log(f"dedup extra channels: {[c[:8] for c in obc]}（帳本正主僅覆蓋 TFF——extra 頻道保留首筆策略）")
