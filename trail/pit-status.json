@@ -1,18 +1,19 @@
 {
  "protocol": "pit-status/1",
  "family": "tff",
- "updated_at": "2026-12-09T16:09:24Z",
+ "updated_at": "2026-12-09T17:19:27Z",
  "mode": "backlog",
- "official_total": 893,
- "official_available": 892,
- "completed_eps": 893,
+ "official_total": 896,
+ "official_available": 896,
+ "completed_eps": 896,
  "true_missing": 0,
- "completion": 1.001,
+ "completion": 1.0,
  "status": "complete",
- "blocked_reason": "audio-lost 1 eps excluded",
+ "follow_lag_days": 0.0,
+ "blocked_reason": "audio-lost 1 eps tracked (not in catalog)",
  "missing_sample": [],
  "retired_count": 0,
  "retired_sample": [],
  "retired_check": "ok",
- "notes": "completion = distinct official episodes in done ledger / available catalog; parts inflate article counts"
+ "notes": "completion = distinct official episodes in done ledger / (merged catalog ∪ live RSS minus in-catalog lost)"
 }
