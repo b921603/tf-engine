@@ -1,6 +1,6 @@
 # tff-sync 設計筆記（引擎內部）
 
-- **分片**：SEG=3600s（歐路單篇音訊上限）；empirical 2026-11-16：AI 字幕 API 的
+- **分片**：SEG=3600s（目標平台單篇音訊上限）；empirical 2026-11-16：AI 字幕 API 的
   「时长超过 60 分钟」回應多為**建文後暫態**（轉碼/佇列窗），patient-retry 10×45s 即解，
   3600s 分片實測可排程；批次回應「其余已成功创建任务」＝部分排程成功 → 視為已排程。
 - **頻道路由**：ep_num → ch_range_for → cid_for；缺頻道 → ntfy 提示（非 dry）。
@@ -12,7 +12,7 @@
   parse_edit_page thumb_fid 不可靠（常空）→ 空 thumb=不變更，伺服器語意安全。
 - **rotate 自舉**：rotate_cache 缺項 → rotate_cache_backfill（edit page 掃描）≤TFS_ROT_BOOTSTRAP_LIMIT。
   **勿與 job_bootstrap（逐集上傳）混淆**。
-- **自動重登**：AuthError → auto_relogin（eudic_login 表單 → GetPrivateChannels 驗證 →
+- **自動重登**：AuthError → auto_relogin（上游登入表單 → GetPrivateChannels 驗證 →
   update_cookie_secret GH sealed box 204）→ 修補內部 cookie 後重試原命令。
 - **budget**：每集下載→轉檔→上傳→刪 conv（ok_all 後）；32k mono ≈ 24MB/h。
 - **wayback feed 快照**：`web.archive.org/web/{ts}id_/https://rss.art19.com/tim-ferriss-show`

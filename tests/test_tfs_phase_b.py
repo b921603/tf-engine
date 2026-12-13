@@ -491,6 +491,39 @@ class TestTfsPhaseB(unittest.TestCase):
             self.assertTrue(ES.update_exp("tff", "t2", 420, "tok", acct="main"))
         self.assertGreaterEqual(saved_states[-1]["slots"][0]["exp"], int(time.time()) + 400)
 
+    def test_shared_media_core_and_ntfy_delegation(self):
+        import media_core as MC
+        import ntfy as NTFY
+
+        # 1) tfs_engine uses shared media_core & ntfy
+        self.assertIs(T._MC, MC)
+        self.assertIs(T._NTFY, NTFY)
+
+        # 2) Anti-spoofing badge parser + edit page parser work cleanly via media_core
+        self.assertFalse(MC.is_processing_box('<div class="dragBox"><a class="rl-title" title="正在处理特辑">正在处理特辑</a></div>'))
+        self.assertTrue(MC.is_processing_box('<div class="dragBox"><span class="badge">正在处理</span></div>'))
+        info = MC.parse_edit_page(
+            '<input class="media_name" value="Ep 1">'
+            '<textarea id="media_textarea">[00:01.00]hello&#xA;</textarea>'
+            '<textarea class="add_channel_textarea_last">Great ep</textarea>'
+            '<div class="ueditor_text"><p>Intro</p></div>'
+            '<img class="channel_img_img_last" data-src="https://cdn/cover.jpg">'
+            '<div class="text_add_img_last" data-fileid="fid-123"></div>'
+        )
+        self.assertEqual(info["title"], "Ep 1")
+        self.assertEqual(info["lrc"], "[00:01.00]hello\n")
+        self.assertEqual(info["desc"], "Great ep")
+        self.assertEqual(info["intros"], "<p>Intro</p>")
+        self.assertEqual(info["intros_html"], "<p>Intro</p>")
+        self.assertEqual(info["thumb_fid"], "fid-123")
+        self.assertEqual(info["thumb_fileid"], "fid-123")
+
+        # 3) ntfy resolves primary/progress lanes and supports split_ntfy_url
+        with mock.patch.dict(os.environ, {"NTFY_TOPIC": "primary-topic", "NTFY_PROGRESS_TOPIC": "prog-topic"}, clear=True):
+            self.assertEqual(NTFY.resolve_lane_url(progress=False), "primary-topic")
+            self.assertEqual(NTFY.resolve_lane_url(progress=True), "prog-topic")
+            self.assertEqual(NTFY.split_ntfy_url("primary-topic"), ("https://ntfy.sh/", "primary-topic"))
+
 
 if __name__ == "__main__":
     unittest.main()
