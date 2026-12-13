@@ -94,21 +94,26 @@ SES.headers.update({"Cookie": _cookie_header(),
 _last_req = [0.0]
 
 
-def req(method, url, *, data=None, files=None, timeout=60, tries=6, auth_check=True):
-    """Rate-gated, WAF-tolerant request. SSL EOF / conn resets → backoff retry."""
+def req(method, url, *, data=None, files=None, headers=None, timeout=60, tries=6, auth_check=True):
+    """Rate-gated, WAF-tolerant request. SSL EOF / conn resets / 429,502,503,504 → backoff retry.
+    Never retries HTTP 500 (uploadprivatemedia is async-create; blind retry creates duplicates)."""
     for i in range(tries):
         wait = _last_req[0] + GAP - time.time()
         if wait > 0:
             time.sleep(wait + 0.15)
         _last_req[0] = time.time()
         try:
-            r = SES.request(method, url, data=data, files=files, timeout=timeout)
+            r = SES.request(method, url, data=data, files=files, headers=headers, timeout=timeout)
             if auth_check and r.status_code in (302, 401):
                 raise AuthError(f"HTTP {r.status_code} — cookie expired?")
             txt = r.text if not files else (r.text or "")
             if auth_check and r.status_code == 200 and "EudicWebSession" in txt[:4000] \
                     and "uploadprivatemedia" not in url:
                 raise AuthError("redirected to login — cookie expired?")
+            if r.status_code in (429, 502, 503, 504) and i < tries - 1:
+                log(f"  http retry {i}: HTTP {r.status_code} {url.split('/')[-1][:40]}")
+                time.sleep(min(4 + 5 * i, 25))
+                continue
             return r
         except AuthError:
             raise
@@ -118,6 +123,30 @@ def req(method, url, *, data=None, files=None, timeout=60, tries=6, auth_check=T
             log(f"  http retry {i}: {type(e).__name__} {str(e)[:70]}")
             time.sleep(min(4 + 5 * i, 25))
     raise RuntimeError("unreachable")
+
+
+def req_json(method, url, *, data=None, files=None, headers=None, timeout=60, tries=6, auth_check=True):
+    """JSON API wrapper over req(): retries empty/whitespace body, JSONDecodeError, or non-200."""
+    last_err = None
+    for i in range(tries):
+        try:
+            r = req(method, url, data=data, files=files, headers=headers,
+                    timeout=timeout, tries=1, auth_check=auth_check)
+            body = (r.text or "").strip()
+            if r.status_code != 200:
+                raise RuntimeError(f"HTTP {r.status_code}: {body[:80]}")
+            if not body:
+                raise ValueError("empty response body")
+            return json.loads(body)
+        except AuthError:
+            raise
+        except Exception as e:
+            last_err = e
+            if i == tries - 1:
+                raise
+            log(f"  json retry {i}: {type(e).__name__} {str(e)[:70]}")
+            time.sleep(min(4 + 5 * i, 25))
+    raise last_err or RuntimeError("unreachable")
 
 
 def eudic_upload(kind, filename, payload, mime):
@@ -147,12 +176,12 @@ def eudic_upload(kind, filename, payload, mime):
     return None
 
 
-TFS_DESC = "Tim Ferriss 深度訪談全集（2014–），自官方 RSS 全量同步，含 AI 逐字稿字幕。"
+TFS_DESC = "The Tim Ferriss Show 深度訪談精選全集，涵蓋商業、健康、創作與人生系統。"
+TFS_GROUP_DESC = "The Tim Ferriss Show 深度訪談全集分組。"
 
 
 def channel_list():
-    r = req("GET", f"{EUDIC}/ting/GetPrivateChannels", timeout=45)
-    return r.json()["channelList"]["UploadedChannels"]
+    return req_json("GET", f"{EUDIC}/ting/GetPrivateChannels", timeout=45)["channelList"]["UploadedChannels"]
 
 
 def channel_cid(pref=""):
@@ -256,9 +285,168 @@ def route_cid(e, items=None):
     return cid_for(_SPECIAL_ROUTE.get(g) or 1)
 
 
+def _banned_check(name):
+    """IsBannedWords returns bare bool (True=banned, False=ok) or dict {success: false}."""
+    try:
+        res = req_json("POST", f"{EUDIC}/ting/IsBannedWords",
+                       data={"name": name, "channelId": ""}, timeout=30)
+        if isinstance(res, bool):
+            return res
+        if isinstance(res, dict):
+            return res.get("success") is False
+    except AuthError:
+        raise
+    except Exception:
+        pass
+    return False
+
+
+def _parse_channel_image(txt):
+    head = (txt or "").split("<item>", 1)[0][:60000]
+    m = re.search(r'<itunes:image[^>]*href="([^"]+)"', head) or \
+        re.search(r"<image>.*?<url>([^<]+)</url>", head, re.S)
+    return html.unescape(m.group(1)).strip() if m else ""
+
+
+def _feed_channel_art():
+    """Fetch official TFF RSS channel artwork (<itunes:image>) → compressed JPEG bytes|None."""
+    try:
+        img_url = _RSS_MEMO.get("channel_image") or ""
+        if not img_url:
+            cache = rj(art_path("rss_cache.json"), {}) or {}
+            img_url = cache.get("channel_image") or ""
+        if not img_url:
+            with requests.get(RSS, headers=UA, timeout=60, stream=True) as r:
+                chunks = []
+                got = 0
+                for ch in r.iter_content(chunk_size=16384):
+                    if not ch:
+                        continue
+                    chunks.append(ch)
+                    got += len(ch)
+                    if got >= 65536:
+                        break
+                img_url = _parse_channel_image(b"".join(chunks).decode("utf-8", "ignore"))
+        if not img_url:
+            items = _RSS_MEMO.get("items") or []
+            for e in reversed(items):
+                if e.get("image"):
+                    img_url = e["image"]
+                    break
+        if not img_url:
+            return None
+        ir = requests.get(img_url, headers=UA, timeout=60)
+        if ir.status_code != 200 or len(ir.content) <= 5000:
+            return None
+        try:
+            return shrink_bytes(ir.content)
+        except Exception:
+            return ir.content
+    except Exception as ex:
+        log(f"  feed art err: {str(ex)[:70]}")
+        return None
+
+
+def _upload_channel_cover():
+    art = _feed_channel_art()
+    if not art:
+        return ""
+    return eudic_upload("thumb", "cover.jpg", art, "image/jpeg") or ""
+
+
+def ensure_channel_cover(cid, name, pre_fid=""):
+    """Ensure channel has a non-default cover via UpdatePrivateChannel (channelId/id fallback)."""
+    try:
+        ch = next((c for c in channel_list() if c.get("Id") == cid), None)
+        if not ch:
+            return False
+        cur = ch.get("Thumb") or ch.get("ThumbUrl") or ""
+        if cur and "default.png" not in cur:
+            return True
+        nm0 = ch.get("Name") or name
+        ct0 = str(ch.get("ChannelType") or "")
+        de0 = html.unescape(ch.get("Description") or TFS_DESC)
+
+        def _try_update(fid_val):
+            for key in ("channelId", "id"):
+                r2 = req("POST", f"{EUDIC}/ting/UpdatePrivateChannel",
+                         data={key: cid, "name": nm0, "thumb": fid_val,
+                               "channelType": ct0, "description": de0},
+                         timeout=60)
+                after = next((c for c in channel_list() if c.get("Id") == cid), {})
+                th = after.get("Thumb") or after.get("ThumbUrl") or ""
+                good = (r2.status_code == 200
+                        and '"success":false' not in (r2.text or "").replace(" ", "")
+                        and bool(th) and "default.png" not in th)
+                log(f"  channel cover[{key}]: {r2.status_code} {(r2.text or '')[:44]} "
+                    f"| thumb={th[:40] or 'EMPTY'}")
+                if good:
+                    return True
+            return False
+
+        if pre_fid and _try_update(pre_fid):
+            return True
+        fid = _upload_channel_cover()
+        if not fid:
+            return False
+        return _try_update(fid)
+    except Exception as ex:
+        log(f"  channel cover err: {str(ex)[:70]}")
+        return False
+
+
+def ensure_group_cover(gid, grp=None, pre_fid=""):
+    """Ensure channel group has a non-default cover via UpdatePrivateChannel?itemtype=7."""
+    try:
+        if grp is None:
+            gl = (req_json("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
+                           data="", timeout=40)
+                  .get("channelList", {}).get("UploadedChannels", []))
+            grp = next((c for c in gl if c.get("Id") == gid), None)
+        if not grp:
+            return False
+        cur = grp.get("Thumb") or grp.get("ThumbUrl") or ""
+        if cur and "default.png" not in cur:
+            return True
+        nm0 = grp.get("Name") or TFS_GROUP
+        _ct = grp.get("ChannelType")
+        ct0 = str(_ct) if _ct is not None and str(_ct) != "" else "2"
+        de0 = html.unescape(grp.get("Description") or TFS_GROUP_DESC)
+
+        def _try_update(fid_val):
+            for key in ("channelId", "id"):
+                r2 = req("POST", f"{EUDIC}/ting/UpdatePrivateChannel?itemtype=7",
+                         data={key: gid, "name": nm0, "thumb": fid_val,
+                               "channelType": ct0, "description": de0},
+                         timeout=60)
+                g2 = (req_json("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
+                               data="", timeout=40)
+                      .get("channelList", {}).get("UploadedChannels", []))
+                after = next((c for c in g2 if c.get("Id") == gid), {})
+                th = after.get("Thumb") or after.get("ThumbUrl") or ""
+                good = (r2.status_code == 200
+                        and '"success":false' not in (r2.text or "").replace(" ", "")
+                        and bool(th) and "default.png" not in th)
+                log(f"  group cover[{key}]: {r2.status_code} {(r2.text or '')[:44]} "
+                    f"| thumb={th[:40] or 'EMPTY'}")
+                if good:
+                    return True
+            return False
+
+        if pre_fid and _try_update(pre_fid):
+            return True
+        fid = _upload_channel_cover()
+        if not fid:
+            return False
+        return _try_update(fid)
+    except Exception as ex:
+        log(f"  group cover err: {str(ex)[:70]}")
+        return False
+
+
 def ensure_channels(dry=False):
     """Create every TFS range channel needed to cover the RSS ep-number span
-    (IsBannedWords precheck → CreatePrivateChannel)."""
+    (IsBannedWords precheck → cover upload → CreatePrivateChannel → verify)."""
     rss = rss_items()
     nums = sorted({ep_num(e["title"]) for e in rss if e["url"] and ep_num(e["title"])})
     hi = max(nums) if nums else 0
@@ -272,21 +460,32 @@ def ensure_channels(dry=False):
         if dry:
             print(f"[dry] would create channel {nm}")
             continue
-        try:
-            r = req("POST", f"{EUDIC}/ting/IsBannedWords",
-                    data={"name": nm, "channelId": ""}, timeout=30)
-            if r.json().get("success") is False:
-                raise RuntimeError(f"channel name rejected by IsBannedWords: {nm}")
-        except RuntimeError:
-            raise
-        except Exception:
-            pass
+        if _banned_check(nm):
+            raise RuntimeError(f"channel name rejected by IsBannedWords: {nm}")
+        fid = _upload_channel_cover()
         r = req("POST", f"{EUDIC}/ting/CreatePrivateChannel",
-                data={"name": nm, "thumb": "", "channelType": "",
+                data={"name": nm, "thumb": fid, "channelType": "",
                       "description": TFS_DESC}, timeout=45)
-        made.append(nm)
         log(f"  create {nm}: {r.status_code} {(r.text or '')[:60]}")
+        create_bad = (r.status_code != 200
+                      or '"success":false' in (r.text or "").replace(" ", ""))
+        if create_bad and fid:
+            log(f"  create {nm} with thumb rejected — fallback thumb='' + ensure_channel_cover")
+            r = req("POST", f"{EUDIC}/ting/CreatePrivateChannel",
+                    data={"name": nm, "thumb": "", "channelType": "",
+                          "description": TFS_DESC}, timeout=45)
+            log(f"  create {nm}(fallback): {r.status_code} {(r.text or '')[:60]}")
+            fid = ""
         time.sleep(GAP)
+        refreshed = {html.unescape(c["Name"]): c for c in channel_list()}
+        if nm in refreshed:
+            new_cid = refreshed[nm]["Id"]
+            _CID_BY_NAME[nm] = new_cid
+            have.add(nm)
+            ensure_channel_cover(new_cid, nm, pre_fid=fid)
+            made.append(nm)
+        else:
+            log(f"  create {nm}: NOT present in channel_list after create — skip")
     if not dry:
         ensure_group()
     return made
@@ -300,24 +499,36 @@ def ensure_group():
     ChannelType-2 channel entities (reverse-engineered from /Scripts/group.js:
     CreatePrivateChannel?itemtype=7 → AddChannelsToPrivateGroup{groupId,channelIds})."""
     try:
-        gl = (req("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
-                  data="", timeout=40).json()
+        gl = (req_json("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
+                       data="", timeout=40)
               .get("channelList", {}).get("UploadedChannels", []))
         grp = next((c for c in gl if c.get("Name") == TFS_GROUP), None)
+        created_fid = ""
         if not grp:
+            created_fid = _upload_channel_cover()
             r = req("POST", f"{EUDIC}/ting/CreatePrivateChannel?itemtype=7",
-                    data={"name": TFS_GROUP, "thumb": "", "channelType": "2",
-                          "description": "The Tim Ferriss Show 全集搬運頻道分組"}, timeout=40)
+                    data={"name": TFS_GROUP, "thumb": created_fid, "channelType": "2",
+                          "description": TFS_GROUP_DESC}, timeout=40)
             log(f"  group create: {r.status_code} {(r.text or '')[:60]}")
+            create_bad = (r.status_code != 200
+                          or '"success":false' in (r.text or "").replace(" ", ""))
+            if create_bad and created_fid:
+                log("  group create with thumb rejected — fallback thumb='' + ensure_group_cover")
+                r = req("POST", f"{EUDIC}/ting/CreatePrivateChannel?itemtype=7",
+                        data={"name": TFS_GROUP, "thumb": "", "channelType": "2",
+                              "description": TFS_GROUP_DESC}, timeout=40)
+                log(f"  group create(fallback): {r.status_code} {(r.text or '')[:60]}")
+                created_fid = ""
             time.sleep(GAP)
-            gl = (req("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
-                      data="", timeout=40).json()
+            gl = (req_json("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
+                           data="", timeout=40)
                   .get("channelList", {}).get("UploadedChannels", []))
             grp = next((c for c in gl if c.get("Name") == TFS_GROUP), None)
             if not grp:
                 log("  group create failed — skip (retry next pass)")
                 return
         gid = grp["Id"]
+        ensure_group_cover(gid, grp=grp, pre_fid=created_fid)
         chans = [c for c in channel_list()
                  if c.get("Name", "").startswith("The Tim Ferriss Show")]
         # AddChannelsToPrivateGroup REWRITES the group's member order to match
@@ -332,7 +543,7 @@ def ensure_group():
                 f"({grp.get('TotalMediaCount')}/{len(chans)}) — skip re-bind")
             return
         def _rng(c):
-            m = re.search(r"#(\d{3})-", c.get("Name", ""))
+            m = re.search(r"#0*(\d+)-", c.get("Name", ""))
             return int(m.group(1)) if m else 0
         ids = [c["Id"] for c in sorted(chans, key=_rng, reverse=True)]
         r = req("POST", f"{EUDIC}/ting/AddChannelsToPrivateGroup",
@@ -340,8 +551,8 @@ def ensure_group():
         ok = '"success":true' in (r.text or "").replace(" ", "")
         if not ok:
             # idempotent refusal when already bound — verify via group count
-            gl2 = (req("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
-                       data="", timeout=40).json()
+            gl2 = (req_json("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
+                            data="", timeout=40)
                    .get("channelList", {}).get("UploadedChannels", []))
             cnt = next((c.get("TotalMediaCount") for c in gl2 if c.get("Id") == gid), None)
             ok = cnt is not None and cnt >= len(ids)
@@ -783,11 +994,13 @@ def rss_items():
             return cache["items"]
         txt = r.text
         items = _parse_rss(txt)
+        ch_img = _parse_channel_image(txt) or cache.get("channel_image", "")
         wj(art_path("rss_cache.json"), {
             "etag": r.headers.get("ETag", ""),
             "lastmod": r.headers.get("Last-Modified", ""),
+            "channel_image": ch_img,
             "ts": now, "items": items})
-        _RSS_MEMO.update(ts=now, items=items)
+        _RSS_MEMO.update(ts=now, items=items, channel_image=ch_img)
         return items
     except Exception as ex:
         if cache.get("items"):
@@ -1907,8 +2120,8 @@ def enforce_group_order():
     pass, after enforce_channel_order + fix_hidden (a re-post may touch a
     member channel's dynamic listing order)."""
     try:
-        gl = (req("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
-                  data="", timeout=40).json()
+        gl = (req_json("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
+                       data="", timeout=40)
               .get("channelList", {}).get("UploadedChannels", []))
         grp = next((c for c in gl if c.get("Name") == TFS_GROUP), None)
         if not grp:
@@ -1941,10 +2154,24 @@ def enforce_group_order():
         if got == want:
             log(f"  group order ok ({len(got)} members, newest first)")
             return
-        r = req("POST", f"{EUDIC}/ting/OrderUserGroupChannels",
-                data=[("groupId", gid)] + [("channelIds", c) for c in want],
+        url = f"{EUDIC}/ting/OrderUserGroupChannels"
+        def _ok(rr):
+            return rr.status_code == 200 and '"success":true' in (rr.text or "").replace(" ", "")
+        r = req("POST", url,
+                data=[("groupId", gid)] + [("channelIds[]", c) for c in want],
                 timeout=60)
-        ok = '"success":true' in (r.text or "").replace(" ", "")
+        ok = _ok(r)
+        if not ok:
+            r = req("POST", url,
+                    data=[("groupId", gid)] + [("channelIds", c) for c in want],
+                    timeout=60)
+            ok = _ok(r)
+        if not ok:
+            r = req("POST", url,
+                    data=json.dumps({"groupId": gid, "channelIds": want}),
+                    headers={"Content-Type": "application/json"},
+                    timeout=60)
+            ok = _ok(r)
         log(f"  ⇕ group order fix ({len(want)} channels): "
             f"{'OK' if ok else (r.text or '')[:60]}")
         if ok:

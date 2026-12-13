@@ -2,9 +2,9 @@ name: dedup-patrol
 
 on:
   schedule:
-    - cron: "15 0,6,12,18 * * *"   # 6h 後備巡檢（delta-guard 無上傳時秒退，成本≈0）
+    - cron: "15 2,14 * * *"   # 12h 後備巡檢（delta-guard＋cooldown 無上傳時秒退，成本≈0）
   workflow_run:
-    workflows: ["tff-sync", "tff-keepalive"]   # sync 完成即觸發（層②聯動：delta-guard 決定是否真掃）
+    workflows: ["tff-sync"]   # sync 完成即觸發（層②聯動：delta-guard 決定是否真掃）
     types: [completed]
   workflow_dispatch:
 

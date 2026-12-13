@@ -12,7 +12,7 @@
 parts ledger 即時落帳（resume=清單∪帳本）——本巡刪器與主 sync 並行安全
 （帳本保護下，巡刪造成的清單波動不會誘發重傳）。
 """
-import json, time, os, sys
+import calendar, json, time, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from collections import defaultdict
 
@@ -195,6 +195,19 @@ def ob_channels():
 _BASE = {}
 
 
+def _utc_now():
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+
+
+def _parse_utc(s):
+    if not s:
+        return 0.0
+    try:
+        return float(calendar.timegm(time.strptime(s, "%Y-%m-%d %H:%M:%S")))
+    except Exception:
+        return 0.0
+
+
 def _deltas():
     global _BASE
     _BASE = rj(BASELINE, {}) or {}
@@ -203,22 +216,29 @@ def _deltas():
     full = False
     try:
         lf = _BASE.get("last_full")
-        full = (not lf) or (time.time() - time.mktime(
+        full = (not lf) or (time.time() - calendar.timegm(
             time.strptime(lf, "%Y-%m-%d %H:%M:%S")) > 7 * 86400)   # strptime 不支援 %F
     except Exception:
         full = True
     tff_delta = bool(tff_ts and tff_ts != (_BASE.get("tff_ts") or "")) or not tff_ts
-    ob_delta = bool(ob_ts and ob_ts != (_BASE.get("ob_ts") or ""))
+    ob_ts_changed = bool(ob_ts and ob_ts != (_BASE.get("ob_ts") or ""))
+    ob_in_progress = ob_pit_in_progress()
+    ob_delta = ob_ts_changed
     if ob_ts is None and not _BASE.get("ob_ts"):
         ob_delta = False                      # 帳本未落地（run 進行中）——無 delta
-    if ob_pit_in_progress():
+    if ob_in_progress:
         ob_delta = True                       # drain 肉搏中：ob 帳本 run 尾才 commit——
                                               # mid-run dups 對指紋全盲（11-27 Evangelicals
                                               # ×10 實證）→ backlog 未竟前每輪強制掃 ob
     if os.environ.get("DEDUP_FULL") == "1":
         full = True
+    cooldown_s = int(os.environ.get("DEDUP_COOLDOWN_S", "1800"))
+    last_scan_ts = _parse_utc(_BASE.get("last_scan_at"))
+    since_scan = (time.time() - last_scan_ts) if last_scan_ts > 0 else None
     return {"tff_ts": tff_ts, "ob_ts": ob_ts, "tff_cids": tff_cids,
-            "tff_delta": tff_delta, "ob_delta": ob_delta, "full": full}
+            "tff_delta": tff_delta, "ob_ts_changed": ob_ts_changed,
+            "ob_in_progress": ob_in_progress, "ob_delta": ob_delta,
+            "full": full, "since_scan": since_scan, "cooldown_s": cooldown_s}
 
 
 def patrol():
@@ -228,14 +248,27 @@ def patrol():
     except Exception:
         _dn = -1
     log(f"delta-guard: tff_delta={d['tff_delta']} ob_delta={d['ob_delta']} "
+        f"(ob_ts_changed={d['ob_ts_changed']} ob_in_progress={d['ob_in_progress']}) "
         f"full={d['full']}（tff_ts={d['tff_ts']} ob_ts={d['ob_ts']}｜tff 帳本 {_dn} 條）")
     if not d["tff_delta"] and not d["ob_delta"] and not d["full"]:
-        _BASE["checked_at"] = time.strftime("%F %T")
+        _BASE["checked_at"] = _utc_now()
         wj(BASELINE, _BASE)
         log("dedup: 無上傳 delta 且未到期全量——秒退（層②聯動）")
         wj(art_path("dup_report.json"),
-           {"at": time.strftime("%F %T"), "mode": "delta-skip",
+           {"at": _utc_now(), "mode": "delta-skip",
             "note": "無上傳活動——dedup 依設計不掃描"})
+        return
+    if (not d["tff_delta"] and not d["ob_ts_changed"] and not d["full"]
+            and os.environ.get("DEDUP_FORCE") != "1"
+            and d["since_scan"] is not None and d["since_scan"] < d["cooldown_s"]):
+        _BASE["checked_at"] = _utc_now()
+        wj(BASELINE, _BASE)
+        log(f"dedup: cooldown-skip（距上次實掃 {int(d['since_scan'])}s < {d['cooldown_s']}s，"
+            f"無真實新上傳 delta）")
+        wj(art_path("dup_report.json"),
+           {"at": _utc_now(), "mode": "cooldown-skip",
+            "since_scan_s": int(d["since_scan"]), "cooldown_s": d["cooldown_s"],
+            "note": "冷卻窗內且無真實新上傳 delta——快速退場"})
         return
     mids_kept, n_done = canonical_mids()
     log(f"dedup patrol: delete_mode={DELETE_MODE} ｜ done={n_done} ｜ canonical mids={len(mids_kept)}")
@@ -244,7 +277,7 @@ def patrol():
     if d["full"]:
         obc_all = ob_channels()
         chans = tfs_channels() + [(0, 0, c) for c in obc_all]
-        _BASE["last_full"] = time.strftime("%F %T")
+        _BASE["last_full"] = _utc_now()
     else:
         if d["tff_delta"]:
             touched = d["tff_cids"]
@@ -258,7 +291,7 @@ def patrol():
             obc_all = ob_channels()
             chans += [(0, 0, c) for c in obc_all]
     if not chans:
-        _BASE["checked_at"] = time.strftime("%F %T")
+        _BASE["checked_at"] = _utc_now()
         wj(BASELINE, _BASE)
         log("dedup: delta 來源無可掃頻道——退場")
         return
@@ -267,7 +300,7 @@ def patrol():
     obc = [c for _, _, c in chans if c in ob_set]
     if EXTRA_CIDS or obc:
         log(f"dedup extra channels: {[c[:8] for c in obc]}（帳本正主僅覆蓋 TFF——extra 頻道保留首筆策略）")
-    report = {"at": time.strftime("%F %T"), "mode": "delete" if DELETE_MODE else "dry",
+    report = {"at": _utc_now(), "mode": "delete" if DELETE_MODE else "dry",
               "channels": [], "deleted": 0, "deleted_list": [],
               "skipped": [], "remaining_dups": {}}
     quota = MAX_DEL
@@ -287,7 +320,7 @@ def patrol():
             for t, m in copies:
                 if m == keep[1]:
                     continue
-                rec = {"ts": time.strftime("%F %T"), "cid": cid[:8], "title": t[:90],
+                rec = {"ts": _utc_now(), "cid": cid[:8], "title": t[:90],
                        "deleted_mid": m, "kept_mid": keep[1], "done": False}
                 if DELETE_MODE and quota > 0:
                     try:
@@ -307,7 +340,7 @@ def patrol():
             report["channels"].append({"cid": cid[:8], "dup_groups": len(dups),
                                        "rows": len(rows)})
             report["deleted_list"].extend(ch_keep)
-            audit({"ts": time.strftime("%F %T"), "cid": cid, "actions": ch_keep})
+            audit({"ts": _utc_now(), "cid": cid, "actions": ch_keep})
         # 刪後覆核（本輪已刪的頻道重掃）
         if ch_del:
             time.sleep(4)
@@ -326,9 +359,11 @@ def patrol():
     if report["deleted_list"] and not (d["tff_delta"] or d["ob_delta"]):
         report["anomaly"] = "無本引擎上傳 delta 卻發現重複＝外部寫入信號（層④canary）——請查是否人為/其他代理上傳"
         log(f"  ⚠ {report['anomaly']}")
+    now_s = _utc_now()
     _BASE.update({"tff_ts": d["tff_ts"] or _BASE.get("tff_ts"),
                   "ob_ts": d["ob_ts"] or _BASE.get("ob_ts"),
-                  "checked_at": time.strftime("%F %T")})
+                  "checked_at": now_s,
+                  "last_scan_at": now_s})
     wj(BASELINE, _BASE)
     wj(art_path("dup_report.json"), report)
     body = (f"模式={report['mode']}｜刪除 {report['deleted']} 份"

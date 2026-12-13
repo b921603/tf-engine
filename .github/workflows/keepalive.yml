@@ -24,7 +24,22 @@ jobs:
           echo "💓 $(date -u '+%F %T') UTC run=${{ github.run_id }}" >> .heartbeat
           tail -n 200 .heartbeat > .heartbeat.tmp && mv .heartbeat.tmp .heartbeat
           git add .heartbeat
-          git diff --cached --quiet || (git commit -m "💓 keepalive" && git pull --rebase && git push)
+          if ! git diff --cached --quiet; then
+            git commit -m "💓 keepalive [skip ci]"
+            pushed=0
+            for i in 1 2 3; do
+              if git pull --rebase origin main && git push origin main; then
+                pushed=1
+                break
+              fi
+              git rebase --abort 2>/dev/null || true
+              sleep 5
+            done
+            if [ "$pushed" -ne 1 ]; then
+              echo "ERROR: keepalive push failed after 3 attempts" >&2
+              exit 1
+            fi
+          fi
       - name: ntfy ping
         env:
           EUDIC_COOKIE: ${{ secrets.EUDIC_COOKIE }}

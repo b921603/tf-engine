@@ -3,8 +3,7 @@ name: tff-sync
 # RSS diff sync (new episodes) → AI-subtitle subsync finishing queue.
 on:
   schedule:
-    - cron: "27 * * * *"
-    - cron: "57 * * * *"   # second tick: GitHub drops scheduled runs under load — two chances per hour, concurrency dedupes
+    - cron: "27 */4 * * *"   # every 4h (6/day; reduces Actions cron drop rate, well inside patrol 36h threshold)
   workflow_dispatch:
     inputs:
       force:
@@ -55,6 +54,7 @@ jobs:
           import tfs_engine as T
           assert callable(T.ff_bootstrap) and callable(T.post_article)
           print('smoke OK: entrypoints present')"
+          python3 -B -m unittest discover -s tests -v
       - name: restore state (done/ledger/rotate_cache/…)
         uses: actions/cache/restore@v5
         with:
