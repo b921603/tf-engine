@@ -51,12 +51,28 @@ def audit(rec):
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
+_LAST_PROCESSING = {}
+
+
 def scan_channel(cid):
-    """[(norm_full_title, [(title, mid)…])] 僅完全同名組（n>1）。"""
-    rows = raw_list(cid)                       # hardened：首頁空會 raise
+    """[(norm_full_title, [(title, mid)…])] 僅完全同名組（n>1）。
+    同時記錄本頻道中狀態為『正在处理』的 mid 集合至 _LAST_PROCESSING[cid]，
+    防殭屍槽位洩漏（Stage #2 E1 實證：刪除正在处理項目會洩漏後端槽位 >=14m48s）。"""
+    try:
+        raw_rows = raw_list(cid, with_status=True)
+    except TypeError:
+        raw_rows = raw_list(cid)
+    rows = []
+    proc_mids = set()
     groups = defaultdict(list)
-    for t, m in rows:
+    for item in raw_rows:
+        t, m = item[0], item[1]
+        is_proc = bool(item[2]) if len(item) >= 3 else False
+        rows.append((t, m))
+        if is_proc:
+            proc_mids.add(m)
         groups[norm_title(t)].append((t, m))   # 全名（含後綴）＝分片身份
+    _LAST_PROCESSING[cid] = proc_mids
     return rows, {k: v for k, v in groups.items() if len(v) > 1}
 
 
@@ -302,9 +318,10 @@ def patrol():
         log(f"dedup extra channels: {[c[:8] for c in obc]}（帳本正主僅覆蓋 TFF——extra 頻道保留首筆策略）")
     report = {"at": _utc_now(), "mode": "delete" if DELETE_MODE else "dry",
               "channels": [], "deleted": 0, "deleted_list": [],
-              "skipped": [], "remaining_dups": {}}
+              "skipped": [], "skipped_processing": 0, "remaining_dups": {}}
     quota = MAX_DEL
     for _a, _b, cid in chans:
+        _LAST_PROCESSING.pop(cid, None)
         try:
             rows, dups = scan_channel(cid)
         except Exception as ex:
@@ -314,14 +331,23 @@ def patrol():
         if not rows:
             report["skipped"].append({"cid": cid[:8], "reason": "empty listing"})
             continue
+        proc_mids = set(_LAST_PROCESSING.get(cid) or ())
         ch_del, ch_keep = [], []
         for key, copies in sorted(dups.items()):
-            keep = next((c for c in copies if c[1] in mids_kept), copies[0])
+            keep = next((c for c in copies if c[1] in mids_kept),
+                        next((c for c in copies if c[1] not in proc_mids), copies[0]))
             for t, m in copies:
                 if m == keep[1]:
                     continue
                 rec = {"ts": _utc_now(), "cid": cid[:8], "title": t[:90],
                        "deleted_mid": m, "kept_mid": keep[1], "done": False}
+                if m in proc_mids:
+                    rec["skipped_processing"] = True
+                    report["skipped_processing"] += 1
+                    log(f"  ⏳ {cid[:8]} skip delete (正在处理 zombie-slot guard): "
+                        f"{t[:56]} [{m[:10]}]")
+                    ch_keep.append(rec)
+                    continue
                 if DELETE_MODE and quota > 0:
                     try:
                         ok = delete_media(m)
@@ -368,7 +394,9 @@ def patrol():
     wj(art_path("dup_report.json"), report)
     body = (f"模式={report['mode']}｜刪除 {report['deleted']} 份"
             f"{'（額度用盡，下輪續）' if quota == 0 else ''}"
-            f"｜待刪 {report['pending_delete']}｜跳過頻道 {len(report['skipped'])}")
+            f"｜待刪 {report['pending_delete']}"
+            f"{'（含處理中跳過 ' + str(report['skipped_processing']) + '）' if report['skipped_processing'] else ''}"
+            f"｜跳過頻道 {len(report['skipped'])}")
     log(f"dedup done: {body}")
     try:
         ntfy("TFF dedup patrol", body, 3)

@@ -359,6 +359,117 @@ class TestTfsPhaseB(unittest.TestCase):
         self.assertIn("for i in 1 2 3", ka_yml)
         self.assertIn("exit 1", ka_yml)
 
+    def test_is_processing_box_and_dedup_zombie_slot_guard(self):
+        # 1) HTML badge parser accuracy (including title false-positive guard)
+        self.assertTrue(T.is_processing_box(
+            '<a class="rl-title" title="Ep 1"></a><span class="badge">正在处理</span>'
+        ))
+        self.assertTrue(T.is_processing_box(
+            '<a class="rl-title" title="Ep 1"></a><div class="status">正在处理</div>'
+        ))
+        self.assertFalse(T.is_processing_box(
+            '<a class="rl-title" title="Ep 1"></a><span class="badge">处理完成</span>'
+        ))
+        self.assertFalse(T.is_processing_box(
+            '<a class="rl-title" title="Episode about 正在处理"></a><span class="badge">处理完成</span>'
+        ))
+        self.assertFalse(T.is_processing_box(
+            '<a class="rl-title" title="Episode about 正在处理"></a>'
+        ))
+
+        # 2) raw_list(with_status=True) + dedup_patrol NEVER deletes a '正在处理' item
+        html_page = (
+            '<div class="dragBox"><a class="rl-title" title="#900 Test Ep"></a>'
+            '<div class="media_id" data="m-proc"></div><span class="badge">正在处理</span></div>'
+            '<div class="dragBox"><a class="rl-title" title="#900 Test Ep"></a>'
+            '<div class="media_id" data="m-done-1"></div><span class="badge">处理完成</span></div>'
+            '<div class="dragBox"><a class="rl-title" title="#900 Test Ep"></a>'
+            '<div class="media_id" data="m-done-2"></div><span class="badge">处理完成</span></div>'
+        )
+        deleted_mids = []
+        with tempfile.TemporaryDirectory() as td:
+            base_file = os.path.join(td, "dedup_baseline.json")
+            rep_file = os.path.join(td, "dup_report.json")
+            Path(base_file).write_text(json.dumps({"last_full": "2026-12-10 00:00:00"}), encoding="utf-8")
+
+            def fake_req(method, url, **kw):
+                if "page=0" in url and "sortby=0" in url:
+                    return _Resp(200, html_page)
+                return _Resp(200, "")
+
+            with mock.patch.object(T, "req", side_effect=fake_req), \
+                 mock.patch.object(T.time, "sleep"), \
+                 mock.patch.object(D, "BASELINE", base_file), \
+                 mock.patch.object(D, "art_path", side_effect=lambda name: os.path.join(td, name)), \
+                 mock.patch.object(D, "DELETE_MODE", True), \
+                 mock.patch.object(D, "tff_latest_and_cids", return_value=("2026-12-13 01:00:00", {"cid-900"})), \
+                 mock.patch.object(D, "ob_latest", return_value="2026-12-12 00:00:00"), \
+                 mock.patch.object(D, "ob_pit_in_progress", return_value=False), \
+                 mock.patch.object(D, "tfs_channels", return_value=[(801, 900, "cid-900")]), \
+                 mock.patch.object(D, "ob_channels", return_value=[]), \
+                 mock.patch.object(D, "canonical_mids", return_value=(set(), 0)), \
+                 mock.patch.object(D, "delete_media", side_effect=lambda m: deleted_mids.append(m) or True), \
+                 mock.patch.object(D, "ntfy"), \
+                 mock.patch.object(D.time, "sleep"), \
+                 mock.patch.dict(os.environ, {"DEDUP_FULL": "0", "DEDUP_FORCE": "1"}):
+                D.patrol()
+
+            rep = json.loads(Path(rep_file).read_text(encoding="utf-8"))
+            # Should keep m-done-1 (first non-processing copy), delete m-done-2, and NEVER delete m-proc
+            self.assertEqual(deleted_mids, ["m-done-2"])
+            self.assertNotIn("m-proc", deleted_mids)
+            self.assertEqual(rep["skipped_processing"], 1)
+            self.assertEqual(rep["deleted"], 1)
+
+    def test_eudic_slots_v3_hardening(self):
+        import eudic_slots as ES
+        # 1) _put_state commits with [skip ci]
+        captured = {}
+
+        def fake_req(method, url, token, payload=None, timeout=40):
+            captured["payload"] = payload
+            return _Resp(200, "{}")
+
+        with mock.patch.object(ES, "_req", side_effect=fake_req):
+            ok, code = ES._put_state({"v": 1, "slots": []}, "sha0", "tok")
+        self.assertTrue(ok)
+        self.assertEqual(code, 200)
+        self.assertIn("[skip ci]", captured["payload"]["message"])
+
+        # 2) claim() degrades cleanly on non-409 PUT failure (no infinite tight loop)
+        put_calls = []
+        with mock.patch.object(ES, "_get_state", return_value=({"v": 1, "slots": []}, "sha1")), \
+             mock.patch.object(ES, "_put_state", side_effect=lambda *a: put_calls.append(1) or (False, 422)), \
+             mock.patch.object(ES.time, "sleep"):
+            sid = ES.claim("tff", "m1", "tok", wait_min=5, ttl=300, poll_s=15)
+        self.assertIsNone(sid)
+        self.assertLessEqual(len(put_calls), 4)
+
+        # 3) release() retries 409 up to 4 times and succeeds
+        rel_puts = [(False, 409), (False, 409), (True, 200)]
+        with mock.patch.object(ES, "_get_state", side_effect=lambda t: (
+            {"v": 1, "slots": [{"slot": 1, "owner": "tff", "acct": "main", "exp": time.time() + 300}]}, "sha"
+        )), \
+             mock.patch.object(ES, "_put_state", side_effect=rel_puts), \
+             mock.patch.object(ES.time, "sleep"):
+            self.assertTrue(ES.release("tff", "t1", "tok", acct="main"))
+
+        # 4) update_exp() anchors TTL with 409 retry
+        upd_puts = [(False, 409), (True, 200)]
+        saved_states = []
+
+        def fake_put(st, sha, tok):
+            saved_states.append(json.loads(json.dumps(st)))
+            return upd_puts.pop(0)
+
+        with mock.patch.object(ES, "_get_state", side_effect=lambda t: (
+            {"v": 1, "slots": [{"slot": 2, "owner": "tff", "acct": "main", "exp": time.time() + 50}]}, "sha"
+        )), \
+             mock.patch.object(ES, "_put_state", side_effect=fake_put), \
+             mock.patch.object(ES.time, "sleep"):
+            self.assertTrue(ES.update_exp("tff", "t2", 420, "tok", acct="main"))
+        self.assertGreaterEqual(saved_states[-1]["slots"][0]["exp"], int(time.time()) + 400)
+
 
 if __name__ == "__main__":
     unittest.main()

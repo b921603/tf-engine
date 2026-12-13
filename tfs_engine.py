@@ -1469,10 +1469,32 @@ def job_login():
          f"🔑 帳號密碼登入成功，secret {'已更新' if updated else '未更新（無 GH_PAT）'}。", 3)
 
 
+_PROC_TAG_RE = re.compile(
+    r'<([a-zA-Z0-9]+)[^>]*>[^<]*(正在处理|处理完成|处理失败)[^<]*</\1>'
+)
+_BADGE_RE = re.compile(
+    r'<span[^>]*class="[^"]*(?:badge|label|state|status)[^"]*"[^>]*>([^<]+)<'
+)
+
+
+def is_processing_box(box_html):
+    """Detect whether a GetPrivateMedias dragBox item is currently '正在处理'.
+    Stage #2 E1 proved deleting a '正在处理' item leaks a backend slot for >=14m48s."""
+    b = box_html or ""
+    m_tag = _PROC_TAG_RE.search(b)
+    if m_tag:
+        return m_tag.group(2) == "正在处理"
+    m_badge = _BADGE_RE.search(b)
+    if m_badge:
+        return "正在处理" in html.unescape(m_badge.group(1))
+    # Fallback: strip title="..." attributes so episode titles cannot cause false positives
+    stripped = re.sub(r'title="[^"]*"', "", b)
+    return "正在处理" in stripped
+
+
 # ─────────────────────────── job: sync ───────────────────────────
-def raw_list(cid):
-    """[(title, mid)] unkeyed — dup-safe (list_articles is title-keyed and
-    silently merges same-title articles).
+def raw_list(cid, with_status=False):
+    """[(title, mid)] (or [(title, mid, is_processing)] when with_status=True) — dup-safe.
     空回應硬化（2026-11-24 dup 事故）：平台清單偶發空/截斷（WAF/一致性延遲）——
     空頁重試 2 次；**首頁空視為 listing 失敗（raise）而非清單結尾**，
     否則 count_channel_parts 少算 → skip=0 → 整集重傳 = 重複分片。"""
@@ -1498,7 +1520,11 @@ def raw_list(cid):
                 tm = re.search(r'rl-title"[^>]*title="([^"]*)"', x)
                 mid = re.search(r'media_id"[^>]*data="([^"]+)"', x)
                 if tm and mid and mid.group(1) not in seen:
-                    out.append((html.unescape(tm.group(1)), mid.group(1)))
+                    title = html.unescape(tm.group(1))
+                    if with_status:
+                        out.append((title, mid.group(1), is_processing_box(x)))
+                    else:
+                        out.append((title, mid.group(1)))
                     seen.add(mid.group(1))
                     got += 1
             if not got:
