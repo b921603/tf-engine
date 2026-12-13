@@ -105,6 +105,8 @@ def peek_slots(token, acct="main"):
 def claim(owner, media, token, wait_min=10, ttl=300, log=None, acct="main", poll_s=15):
     """佔一槽（v3：per-account 池、可調 poll_s、非 409 PUT 退避＋deadline 降級）。
     成功→slot_id（如 'o1'）；池滿逾時或 API 異常→None（呼叫者降級直上）。"""
+    if not owner or not token:
+        return None
     poll = max(1.0, float(poll_s)) if poll_s else 15.0
     deadline = time.time() + max(0.0, float(wait_min)) * 60.0
     n_max = _slots_for(acct)
@@ -163,7 +165,7 @@ def claim(owner, media, token, wait_min=10, ttl=300, log=None, acct="main", poll
 
 def update_exp(owner, sid, ttl, token, acct="main", log=None):
     """在 post() 真正回 200 後重新錨定槽位 TTL（帶 409 樂觀鎖重試，最多 4 次）。"""
-    if not token or not sid:
+    if not owner or not token or not sid:
         return False
     ttl_eff = int(ttl if ttl and ttl > 0 else CLAIM_TTL)
     for attempt in range(4):
@@ -198,20 +200,26 @@ def update_exp(owner, sid, ttl, token, acct="main", log=None):
 
 
 def release(owner, sid, token, log=None, acct="main"):
-    """立即釋放槽位（create 失敗或感測器確認处理完成時呼叫；帶 409 重試最多 4 次）。"""
-    if not token or not sid:
+    """立即釋放槽位（create 失敗或感測器確認处理完成時呼叫；帶 409 重試最多 4 次，並順帶清理過期條目）。"""
+    if not owner or not token or not sid:
         return False
     for attempt in range(4):
         state, sha = _get_state(token)
         if state is None:
             return False
-        before = len(state["slots"])
+        had_sid = any(
+            s.get("owner") == owner
+            and s.get("acct", "main") == acct
+            and f"{owner[0]}{s.get('slot')}" == sid
+            for s in state.get("slots", [])
+        )
+        if not had_sid:
+            return True
+        state = _sweep(state)
         state["slots"] = [s for s in state["slots"]
                           if not (s.get("owner") == owner
                                   and s.get("acct", "main") == acct
                                   and f"{owner[0]}{s.get('slot')}" == sid)]
-        if len(state["slots"]) == before:
-            return True
         ok, code = _put_state(state, sha, token)
         if ok:
             if log:

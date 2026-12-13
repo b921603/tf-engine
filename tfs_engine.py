@@ -1469,6 +1469,10 @@ def job_login():
          f"🔑 帳號密碼登入成功，secret {'已更新' if updated else '未更新（無 GH_PAT）'}。", 3)
 
 
+_RL_TITLE_TAG_RE = re.compile(
+    r'<([a-zA-Z0-9]+)[^>]*class="[^"]*rl-title[^"]*"[^>]*>.*?</\1>',
+    re.S,
+)
 _PROC_TAG_RE = re.compile(
     r'<([a-zA-Z0-9]+)[^>]*>[^<]*(正在处理|处理完成|处理失败)[^<]*</\1>'
 )
@@ -1479,17 +1483,22 @@ _BADGE_RE = re.compile(
 
 def is_processing_box(box_html):
     """Detect whether a GetPrivateMedias dragBox item is currently '正在处理'.
-    Stage #2 E1 proved deleting a '正在处理' item leaks a backend slot for >=14m48s."""
+    Stage #2 E1 proved deleting a '正在处理' item leaks a backend slot for >=14m48s.
+    Checks explicit status badge spans first and strips rl-title elements/title attributes
+    so episode titles mentioning 处理完成/正在处理 can never spoof the badge."""
     b = box_html or ""
-    m_tag = _PROC_TAG_RE.search(b)
+    for m_badge in _BADGE_RE.finditer(b):
+        txt = html.unescape(m_badge.group(1)).strip()
+        if "正在处理" in txt:
+            return True
+        if "处理完成" in txt or "处理失败" in txt or "失败" in txt:
+            return False
+    cleaned = _RL_TITLE_TAG_RE.sub("", b)
+    cleaned = re.sub(r'title="[^"]*"', "", cleaned)
+    m_tag = _PROC_TAG_RE.search(cleaned)
     if m_tag:
         return m_tag.group(2) == "正在处理"
-    m_badge = _BADGE_RE.search(b)
-    if m_badge:
-        return "正在处理" in html.unescape(m_badge.group(1))
-    # Fallback: strip title="..." attributes so episode titles cannot cause false positives
-    stripped = re.sub(r'title="[^"]*"', "", b)
-    return "正在处理" in stripped
+    return "正在处理" in cleaned
 
 
 # ─────────────────────────── job: sync ───────────────────────────

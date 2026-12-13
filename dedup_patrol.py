@@ -386,10 +386,14 @@ def patrol():
         report["anomaly"] = "無本引擎上傳 delta 卻發現重複＝外部寫入信號（層④canary）——請查是否人為/其他代理上傳"
         log(f"  ⚠ {report['anomaly']}")
     now_s = _utc_now()
-    _BASE.update({"tff_ts": d["tff_ts"] or _BASE.get("tff_ts"),
-                  "ob_ts": d["ob_ts"] or _BASE.get("ob_ts"),
-                  "checked_at": now_s,
-                  "last_scan_at": now_s})
+    if report["skipped_processing"] > 0:
+        # 保留原 tff_ts/ob_ts，確保處理中項目完轉後下輪自動覆核清理（免等 7 天全掃）
+        _BASE.update({"checked_at": now_s, "last_scan_at": now_s})
+    else:
+        _BASE.update({"tff_ts": d["tff_ts"] or _BASE.get("tff_ts"),
+                      "ob_ts": d["ob_ts"] or _BASE.get("ob_ts"),
+                      "checked_at": now_s,
+                      "last_scan_at": now_s})
     wj(BASELINE, _BASE)
     wj(art_path("dup_report.json"), report)
     body = (f"模式={report['mode']}｜刪除 {report['deleted']} 份"

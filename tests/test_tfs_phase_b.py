@@ -371,10 +371,16 @@ class TestTfsPhaseB(unittest.TestCase):
             '<a class="rl-title" title="Ep 1"></a><span class="badge">处理完成</span>'
         ))
         self.assertFalse(T.is_processing_box(
-            '<a class="rl-title" title="Episode about 正在处理"></a><span class="badge">处理完成</span>'
+            '<a class="rl-title" title="Episode about 正在处理">Episode about 正在处理</a><span class="badge">处理完成</span>'
+        ))
+        self.assertTrue(T.is_processing_box(
+            '<a class="rl-title" title="Episode about 处理完成">Episode about 处理完成</a><span class="badge">正在处理</span>'
+        ))
+        self.assertTrue(T.is_processing_box(
+            '<a class="rl-title" title="Episode about 处理完成">Episode about 处理完成</a><div class="status">正在处理</div>'
         ))
         self.assertFalse(T.is_processing_box(
-            '<a class="rl-title" title="Episode about 正在处理"></a>'
+            '<a class="rl-title" title="Episode about 正在处理">Episode about 正在处理</a>'
         ))
 
         # 2) raw_list(with_status=True) + dedup_patrol NEVER deletes a '正在处理' item
@@ -420,6 +426,9 @@ class TestTfsPhaseB(unittest.TestCase):
             self.assertNotIn("m-proc", deleted_mids)
             self.assertEqual(rep["skipped_processing"], 1)
             self.assertEqual(rep["deleted"], 1)
+            # Because skipped_processing > 0, baseline tff_ts/ob_ts must NOT advance so next run revisits
+            saved_b = json.loads(Path(base_file).read_text(encoding="utf-8"))
+            self.assertNotEqual(saved_b.get("tff_ts"), "2026-12-13 01:00:00")
 
     def test_eudic_slots_v3_hardening(self):
         import eudic_slots as ES
@@ -454,7 +463,19 @@ class TestTfsPhaseB(unittest.TestCase):
              mock.patch.object(ES.time, "sleep"):
             self.assertTrue(ES.release("tff", "t1", "tok", acct="main"))
 
-        # 4) update_exp() anchors TTL with 409 retry
+        # 4) release() sweeps already-expired zombie slots on write
+        rel_written = []
+        with mock.patch.object(ES, "_get_state", return_value=(
+            {"v": 1, "slots": [
+                {"slot": 1, "owner": "tff", "acct": "main", "exp": time.time() + 300},
+                {"slot": 2, "owner": "ob", "acct": "main", "exp": time.time() - 60},
+            ]}, "sha"
+        )), \
+             mock.patch.object(ES, "_put_state", side_effect=lambda st, sha, tok: rel_written.append(json.loads(json.dumps(st))) or (True, 200)):
+            self.assertTrue(ES.release("tff", "t1", "tok", acct="main"))
+        self.assertEqual(rel_written[-1]["slots"], [])
+
+        # 5) update_exp() anchors TTL with 409 retry
         upd_puts = [(False, 409), (True, 200)]
         saved_states = []
 
