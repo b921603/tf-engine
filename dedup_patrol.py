@@ -232,7 +232,7 @@ def _deltas():
                                               # ×10 實證）→ backlog 未竟前每輪強制掃 ob
     if os.environ.get("DEDUP_FULL") == "1":
         full = True
-    cooldown_s = int(os.environ.get("DEDUP_COOLDOWN_S", "1800"))
+    cooldown_s = int(os.environ.get("DEDUP_COOLDOWN_S") or "1800")
     last_scan_ts = _parse_utc(_BASE.get("last_scan_at"))
     since_scan = (time.time() - last_scan_ts) if last_scan_ts > 0 else None
     return {"tff_ts": tff_ts, "ob_ts": ob_ts, "tff_cids": tff_cids,

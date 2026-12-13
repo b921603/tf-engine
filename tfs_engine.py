@@ -125,8 +125,9 @@ def req(method, url, *, data=None, files=None, headers=None, timeout=60, tries=6
     raise RuntimeError("unreachable")
 
 
-def req_json(method, url, *, data=None, files=None, headers=None, timeout=60, tries=6, auth_check=True):
-    """JSON API wrapper over req(): retries empty/whitespace body, JSONDecodeError, or non-200."""
+def req_json(method, url, *, data=None, files=None, headers=None, timeout=60, tries=6, auth_check=True, expect_key=None):
+    """JSON API wrapper over req(): retries empty/whitespace/null body, JSONDecodeError,
+    missing expected key, or non-200."""
     last_err = None
     for i in range(tries):
         try:
@@ -137,7 +138,12 @@ def req_json(method, url, *, data=None, files=None, headers=None, timeout=60, tr
                 raise RuntimeError(f"HTTP {r.status_code}: {body[:80]}")
             if not body:
                 raise ValueError("empty response body")
-            return json.loads(body)
+            res = json.loads(body)
+            if res is None:
+                raise ValueError("null JSON response")
+            if expect_key and (not isinstance(res, dict) or res.get(expect_key) is None):
+                raise ValueError(f"missing JSON key {expect_key!r}: {body[:80]}")
+            return res
         except AuthError:
             raise
         except Exception as e:
@@ -181,7 +187,8 @@ TFS_GROUP_DESC = "The Tim Ferriss Show 深度訪談全集分組。"
 
 
 def channel_list():
-    return req_json("GET", f"{EUDIC}/ting/GetPrivateChannels", timeout=45)["channelList"]["UploadedChannels"]
+    j = req_json("GET", f"{EUDIC}/ting/GetPrivateChannels", timeout=45, expect_key="channelList")
+    return (j.get("channelList") or {}).get("UploadedChannels") or []
 
 
 def channel_cid(pref=""):
@@ -400,8 +407,8 @@ def ensure_group_cover(gid, grp=None, pre_fid=""):
     try:
         if grp is None:
             gl = (req_json("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
-                           data="", timeout=40)
-                  .get("channelList", {}).get("UploadedChannels", []))
+                           data="", timeout=40, expect_key="channelList")
+                  .get("channelList", {}).get("UploadedChannels") or [])
             grp = next((c for c in gl if c.get("Id") == gid), None)
         if not grp:
             return False
@@ -420,8 +427,8 @@ def ensure_group_cover(gid, grp=None, pre_fid=""):
                                "channelType": ct0, "description": de0},
                          timeout=60)
                 g2 = (req_json("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
-                               data="", timeout=40)
-                      .get("channelList", {}).get("UploadedChannels", []))
+                               data="", timeout=40, expect_key="channelList")
+                      .get("channelList", {}).get("UploadedChannels") or [])
                 after = next((c for c in g2 if c.get("Id") == gid), {})
                 th = after.get("Thumb") or after.get("ThumbUrl") or ""
                 good = (r2.status_code == 200
@@ -500,8 +507,8 @@ def ensure_group():
     CreatePrivateChannel?itemtype=7 → AddChannelsToPrivateGroup{groupId,channelIds})."""
     try:
         gl = (req_json("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
-                       data="", timeout=40)
-              .get("channelList", {}).get("UploadedChannels", []))
+                       data="", timeout=40, expect_key="channelList")
+              .get("channelList", {}).get("UploadedChannels") or [])
         grp = next((c for c in gl if c.get("Name") == TFS_GROUP), None)
         created_fid = ""
         if not grp:
@@ -521,8 +528,8 @@ def ensure_group():
                 created_fid = ""
             time.sleep(GAP)
             gl = (req_json("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
-                           data="", timeout=40)
-                  .get("channelList", {}).get("UploadedChannels", []))
+                           data="", timeout=40, expect_key="channelList")
+                  .get("channelList", {}).get("UploadedChannels") or [])
             grp = next((c for c in gl if c.get("Name") == TFS_GROUP), None)
             if not grp:
                 log("  group create failed — skip (retry next pass)")
@@ -552,8 +559,8 @@ def ensure_group():
         if not ok:
             # idempotent refusal when already bound — verify via group count
             gl2 = (req_json("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
-                            data="", timeout=40)
-                   .get("channelList", {}).get("UploadedChannels", []))
+                            data="", timeout=40, expect_key="channelList")
+                   .get("channelList", {}).get("UploadedChannels") or [])
             cnt = next((c.get("TotalMediaCount") for c in gl2 if c.get("Id") == gid), None)
             ok = cnt is not None and cnt >= len(ids)
             if ok:
@@ -989,7 +996,7 @@ def rss_items():
     try:
         r = requests.get(RSS, headers=hdr, timeout=300)
         if r.status_code == 304 and cache.get("items"):
-            _RSS_MEMO.update(ts=now, items=cache["items"])
+            _RSS_MEMO.update(ts=now, items=cache["items"], channel_image=cache.get("channel_image", ""))
             log("  rss 304 — cached catalog reused")
             return cache["items"]
         txt = r.text
@@ -1005,7 +1012,7 @@ def rss_items():
     except Exception as ex:
         if cache.get("items"):
             log(f"  rss fetch err ({str(ex)[:60]}) — stale cache fallback")
-            _RSS_MEMO.update(ts=now, items=cache["items"])
+            _RSS_MEMO.update(ts=now, items=cache["items"], channel_image=cache.get("channel_image", ""))
             return cache["items"]
         raise
 
@@ -2121,8 +2128,8 @@ def enforce_group_order():
     member channel's dynamic listing order)."""
     try:
         gl = (req_json("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
-                       data="", timeout=40)
-              .get("channelList", {}).get("UploadedChannels", []))
+                       data="", timeout=40, expect_key="channelList")
+              .get("channelList", {}).get("UploadedChannels") or [])
         grp = next((c for c in gl if c.get("Name") == TFS_GROUP), None)
         if not grp:
             log("  group order: group not found — skip")

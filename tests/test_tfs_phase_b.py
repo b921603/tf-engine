@@ -84,14 +84,29 @@ class TestTfsPhaseB(unittest.TestCase):
         seq = [
             _Resp(200, ""),
             _Resp(200, "   \n  "),
+            _Resp(200, "null"),
+            _Resp(200, '{"code": 500, "msg": "waf busy"}'),
             _Resp(502, "<html>502</html>"),
             _Resp(200, '{"channelList": {"UploadedChannels": []}}'),
         ]
         with mock.patch.object(T, "req", side_effect=seq) as m_req, \
              mock.patch.object(T.time, "sleep"):
-            res = T.req_json("GET", f"{T.EUDIC}/ting/GetPrivateChannels", tries=5)
+            res = T.req_json("GET", f"{T.EUDIC}/ting/GetPrivateChannels",
+                             tries=6, expect_key="channelList")
             self.assertEqual(res["channelList"]["UploadedChannels"], [])
-            self.assertEqual(m_req.call_count, 4)
+            self.assertEqual(m_req.call_count, 6)
+
+    def test_dedup_empty_cooldown_env_defaults_safely(self):
+        with tempfile.TemporaryDirectory() as td:
+            base_file = os.path.join(td, "dedup_baseline.json")
+            Path(base_file).write_text(json.dumps({"last_full": "2026-12-10 00:00:00"}), encoding="utf-8")
+            with mock.patch.object(D, "BASELINE", base_file), \
+                 mock.patch.object(D, "tff_latest_and_cids", return_value=("2026-12-10 00:00:00", set())), \
+                 mock.patch.object(D, "ob_latest", return_value="2026-12-12 00:00:00"), \
+                 mock.patch.object(D, "ob_pit_in_progress", return_value=False), \
+                 mock.patch.dict(os.environ, {"DEDUP_COOLDOWN_S": ""}):
+                d = D._deltas()
+            self.assertEqual(d["cooldown_s"], 1800)
 
     def test_ensure_channels_cover_fallback_and_verify(self):
         rss = [{"title": "#901 Guest Name", "url": "https://example.com/901.mp3", "image": ""}]
