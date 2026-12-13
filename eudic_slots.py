@@ -1,7 +1,7 @@
 """
-eudic_slots.py v3 — 歐路帳號級上傳槽位統御層（跨 repo 共享）
+eudic_slots.py v3 — 目標平台帳號級上傳槽位統御層（跨 repo 共享）
 
-背景（T-063 實證 2026-11-23）：Eusoft 平台 per-account 併發處理進程 ≤5；
+背景（T-063 實證 2026-11-23）：目標平台 per-account 併發處理進程 ≤5；
 滿時 create 被拒「你已有 5 个资源进程在上传…」。三個上傳源（tf-engine/htf-engine/
 routines podcast）同帳號盲跑→窗口重疊→create=FAIL。
 

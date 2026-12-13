@@ -792,6 +792,32 @@ class MediaClient:
         )
         return r.status_code == 200 and '"success":true' in (r.text or "").replace(" ", "")
 
+    def get_edit_page(self, cid: str, mid: str) -> dict:
+        """Fetch /Ting/upload edit page for a single media item and parse superset metadata."""
+        r = self.req(
+            "GET",
+            f"{self.base}/Ting/upload?channelid={cid}&mediaid={mid}&itemType=0",
+            timeout=45,
+            tries=2,
+        )
+        if r.status_code != 200 or not (r.text or "").strip():
+            return {}
+        return parse_edit_page(r.text)
+
+    def batch_ai_subtitle(self, cid: str, mids: list[str]) -> bool:
+        """Queue server-side AI subtitles via verified jQuery mediaIds[] contract (VIP only)."""
+        if not mids:
+            return True
+        r = self.req(
+            "POST",
+            f"{self.base}/ting/BatchAiSubtitle",
+            data={"mediaIds[]": list(mids), "channelId": cid},
+            timeout=60,
+            tries=2,
+        )
+        flat = (r.text or "").replace(" ", "")
+        return r.status_code == 200 and '"success":true' in flat
+
     def add_channels_to_group(self, gid: str, channel_ids: list[str]) -> bool:
         r = self.req(
             "POST",
@@ -799,19 +825,29 @@ class MediaClient:
             data=[("groupId", gid)] + [("channelIds", c) for c in channel_ids],
             timeout=60,
         )
-        return r.status_code == 200 and '"success":false' not in (r.text or "").replace(" ", "")
+        txt = (r.text or "").strip()
+        flat = txt.replace(" ", "")
+        return (
+            r.status_code == 200
+            and bool(txt)
+            and not txt.startswith("<")
+            and '"success":false' not in flat
+            and '"code":500' not in flat
+        )
 
     def update_private_channel(
         self,
         cid: str,
         name: str,
         description: str,
-        thumb: str = "",
+        thumb: str | None = "",
         channel_type: str = "",
         itemtype: int | None = None,
     ) -> bool:
         qs = f"?itemtype={itemtype}" if itemtype is not None else ""
-        for key in ("channelId", "id"):
+        # Group updates (?itemtype=7) reliably accept 'id' first; regular channels accept 'channelId'/'id'
+        keys = ("id", "channelId") if itemtype == 7 else ("channelId", "id")
+        for key in keys:
             data = {
                 key: cid,
                 "name": name,
@@ -821,7 +857,15 @@ class MediaClient:
             if thumb is not None:
                 data["thumb"] = thumb
             r = self.req("POST", f"{self.base}/ting/UpdatePrivateChannel{qs}", data=data, timeout=60)
-            if r.status_code == 200 and '"success":false' not in (r.text or "").replace(" ", ""):
+            txt = (r.text or "").strip()
+            flat = txt.replace(" ", "")
+            if (
+                r.status_code == 200
+                and bool(txt)
+                and not txt.startswith("<")
+                and '"success":false' not in flat
+                and '"code":500' not in flat
+            ):
                 return True
         return False
 
