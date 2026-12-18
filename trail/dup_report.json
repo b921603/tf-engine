@@ -1,1 +1,1 @@
-{"at": "2026-12-18 00:19:29", "mode": "delete", "channels": [], "deleted": 0, "deleted_list": [], "skipped": [], "skipped_processing": 0, "remaining_dups": {}, "pending_delete": 0}
+{"at": "2026-12-18 05:40:52", "mode": "delta-skip", "note": "無上傳活動——dedup 依設計不掃描"}
