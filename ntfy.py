@@ -15,11 +15,13 @@ Security & protocol invariants:
 from __future__ import annotations
 
 import os
+import time
 from urllib.parse import urlsplit
 
 import requests
 
 DEFAULT_ROOT = "https://ntfy.sh/"
+RETRY_BACKOFFS = (0, 2, 5)
 
 
 def split_ntfy_url(raw: str) -> tuple[str, str]:
@@ -86,9 +88,13 @@ def resolve_lane_url(progress: bool = False, url=None) -> str:
     return ""
 
 
-def send(title, body, prio=3, tags=None, url=None, log=None, timeout=30,
-         click=None, progress: bool = False) -> bool:
-    """Publish a notification via standalone requests.post (never shares Session)."""
+def send(title, body, prio=3, tags=None, url=None, log=None, timeout=15,
+         click=None, progress: bool = False, retries: int = 3, sleep=time.sleep) -> bool:
+    """Publish a notification via standalone requests.post (never shares Session).
+
+    Retries up to `retries` attempts (default 3, backoff 0s/2s/5s, 15s timeout) on
+    requests.RequestException or HTTP 5xx / 429; never raises.
+    """
     raw = resolve_lane_url(progress=progress, url=url)
     if not raw:
         return False
@@ -109,14 +115,32 @@ def send(title, body, prio=3, tags=None, url=None, log=None, timeout=30,
     click_s = str(click).strip() if click else ""
     if click_s:
         payload["click"] = click_s
-    try:
-        r = requests.post(root, json=payload, timeout=timeout)
-        if r is not None and getattr(r, "status_code", 200) != 200:
+
+    attempts = max(1, int(retries))
+    last_err = ""
+    for i in range(attempts):
+        if i > 0:
+            delay = RETRY_BACKOFFS[i] if i < len(RETRY_BACKOFFS) else RETRY_BACKOFFS[-1]
+            if delay > 0:
+                sleep(delay)
+        try:
+            r = requests.post(root, json=payload, timeout=timeout)
+            status = getattr(r, "status_code", 200) if r is not None else 200
+            if status == 200:
+                return True
+            last_err = f"ntfy HTTP {status}: {(getattr(r, 'text', '') or '')[:80]}"
+            if status == 429 or status >= 500:
+                continue
             if log:
-                log(f"ntfy HTTP {r.status_code}: {(getattr(r, 'text', '') or '')[:80]}")
+                log(last_err)
             return False
-        return True
-    except Exception as ex:
-        if log:
-            log(f"ntfy err: {str(ex)[:80]}")
-        return False
+        except requests.RequestException as ex:
+            last_err = f"ntfy err: {str(ex)[:80]}"
+            continue
+        except Exception as ex:
+            if log:
+                log(f"ntfy err: {str(ex)[:80]}")
+            return False
+    if log and last_err:
+        log(f"{last_err} (after {attempts} attempts)")
+    return False

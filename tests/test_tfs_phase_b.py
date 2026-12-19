@@ -518,11 +518,28 @@ class TestTfsPhaseB(unittest.TestCase):
         self.assertEqual(info["thumb_fid"], "fid-123")
         self.assertEqual(info["thumb_fileid"], "fid-123")
 
-        # 3) ntfy resolves primary/progress lanes and supports split_ntfy_url
+        # 3) ntfy resolves primary/progress lanes, supports split_ntfy_url, and retries transient errors (0s, 2s, 5s)
         with mock.patch.dict(os.environ, {"NTFY_TOPIC": "primary-topic", "NTFY_PROGRESS_TOPIC": "prog-topic"}, clear=True):
             self.assertEqual(NTFY.resolve_lane_url(progress=False), "primary-topic")
             self.assertEqual(NTFY.resolve_lane_url(progress=True), "prog-topic")
             self.assertEqual(NTFY.split_ntfy_url("primary-topic"), ("https://ntfy.sh/", "primary-topic"))
+
+        sleeps = []
+        seq = iter([
+            NTFY.requests.ConnectionError("reset"),
+            _Resp(503, "busy"),
+            _Resp(200, '{"id":"ok"}'),
+        ])
+        def fake_ntfy_post(url, **kw):
+            self.assertEqual(kw.get("timeout"), 15)
+            nxt = next(seq)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+        with mock.patch.object(NTFY.requests, "post", side_effect=fake_ntfy_post):
+            ok = NTFY.send("t", "b", url="https://ntfy.sh/test-topic", sleep=lambda s: sleeps.append(s))
+        self.assertTrue(ok)
+        self.assertEqual(sleeps, [2, 5])
 
 
 if __name__ == "__main__":
