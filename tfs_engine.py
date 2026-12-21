@@ -137,8 +137,13 @@ def eudic_upload(kind, filename, payload, mime):
     GitHub runners sit far from eudic — measured uplink ~23 KB/s (Azure→CN),
     so a 32 kbps episode (~12 MB) needs ~8-9 min: media gets a long per-try
     socket timeout and fewer tries to fit the workflow budget."""
-    files = {"file": (filename, payload, mime)}
     big = kind != "thumb"
+    if not big and payload:
+        orig_len = len(payload)
+        filename, payload, mime = _MC.prepare_thumb_upload(filename, payload, mime)
+        if len(payload) < orig_len:
+            log(f"  thumb compress: {orig_len // 1024}KB -> {len(payload) // 1024}KB")
+    files = {"file": (filename, payload, mime)}
     timeout, tries = ((int(os.environ.get("TFS_MEDIA_TIMEOUT", "900")), 2)
                       if big else (180, 6))
     for i in range(tries):
@@ -149,8 +154,12 @@ def eudic_upload(kind, filename, payload, mime):
             j = json.loads(r.text or "{}")
             if j.get("success") and (j.get("fileId") or j.get("result")):
                 return j.get("fileId") or j.get("result").split("/")[-1]
-            busy5 = "处理程序" in (r.text or "") or "还在处理" in (r.text or "")
-            log(f"  upload try{i}: {(r.text or '')[:100]}")
+            txt = r.text or ""
+            if not big and any(tok in txt for tok in _MC.THUMB_TOO_LARGE_TOKENS):
+                log(f"  upload rejected (size): {txt[:100]}")
+                return None
+            busy5 = "处理程序" in txt or "还在处理" in txt
+            log(f"  upload try{i}: {txt[:100]}")
         except AuthError:
             raise
         except Exception as e:

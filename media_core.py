@@ -31,6 +31,8 @@ UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.3
 WAF_GAP = 2.4
 GAP_READ = 0.8
 SLOT_BUSY = ("处理程序", "资源处理", "资源进程", "还在处理")
+MAX_THUMB_BYTES = 1_990_000  # strictly < 2_000_000 (2 MB) and < 2_097_152 (2 MiB)
+THUMB_TOO_LARGE_TOKENS = ("不能超过", "不能超過", "切割后上传", "切割後上傳")
 BANNED_DESC_RE = re.compile(
     r"(RSS|同步|AI ?字幕|AI ?逐字稿|逐字稿|搬运|搬運|"
     r"uploadprivatemedia|needAISubtitle|官方同步)",
@@ -217,6 +219,105 @@ def compress_cover(img_bytes: bytes, max_dim: int = 500, max_kb: int = 180) -> b
         return best or img_bytes
     except Exception:
         return img_bytes
+
+
+def fit_thumb_bytes(img_bytes: bytes, max_bytes: int = MAX_THUMB_BYTES) -> bytes:
+    """Ensure thumbnail image bytes fit strictly under max_bytes (default 1.99 MB < 2M).
+
+    - Pass-through unchanged when already <= max_bytes (zero quality loss).
+    - When > max_bytes, uses Pillow to encode JPEG maximizing visual quality just
+      below max_bytes via binary search on quality, falling back to gentle 0.85x
+      dimension scaling only if acceptable JPEG quality still exceeds max_bytes.
+    - Gracefully returns original bytes if Pillow is unavailable or decode fails.
+    """
+    if not img_bytes or len(img_bytes) <= max_bytes:
+        return img_bytes
+    try:
+        from PIL import Image, ImageFile
+
+        if getattr(ImageFile, "MAXBLOCK", 0) < 4 * 1024 * 1024:
+            ImageFile.MAXBLOCK = 4 * 1024 * 1024
+
+        im = Image.open(io.BytesIO(img_bytes))
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[-1])
+            im = bg
+        elif im.mode != "RGB":
+            im = im.convert("RGB")
+
+        def _encode(img, q: int, subsampling: int | None = None) -> bytes:
+            kw = {"quality": q, "optimize": True}
+            if subsampling is not None:
+                kw["subsampling"] = subsampling
+            try:
+                buf = io.BytesIO()
+                img.save(buf, "JPEG", **kw)
+                return buf.getvalue()
+            except OSError:
+                kw["optimize"] = False
+                buf = io.BytesIO()
+                img.save(buf, "JPEG", **kw)
+                return buf.getvalue()
+
+        work = im
+        smallest = b""
+        for step in range(10):
+            # Prefer full crispness at current resolution if it already fits
+            for sub in (0, None):
+                b95 = _encode(work, 95, subsampling=sub)
+                if len(b95) <= max_bytes:
+                    return b95
+            min_q = 75 if step < 4 else 55
+            bmin = _encode(work, min_q)
+            if not smallest or len(bmin) < len(smallest):
+                smallest = bmin
+            if len(bmin) <= max_bytes:
+                lo, hi = min_q, 94
+                best = bmin
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    cand = _encode(work, mid)
+                    if len(cand) <= max_bytes:
+                        best = cand
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                return best
+            w, h = work.size
+            nw, nh = max(256, int(w * 0.85)), max(256, int(h * 0.85))
+            if (nw, nh) == (w, h):
+                break
+            work = im.resize((nw, nh), Image.LANCZOS)
+
+        # Last-resort quality ramp at smallest resolution
+        for q in (45, 35, 25):
+            cand = _encode(work, q)
+            if len(cand) <= max_bytes:
+                return cand
+            if not smallest or len(cand) < len(smallest):
+                smallest = cand
+        return smallest or img_bytes
+    except Exception:
+        return img_bytes
+
+
+def prepare_thumb_upload(
+    filename: str,
+    payload: bytes,
+    mime: str,
+    max_bytes: int = MAX_THUMB_BYTES,
+) -> tuple[str, bytes, str]:
+    """Compress oversized thumbnail payloads and align JPEG filename/mime when re-encoded."""
+    out = fit_thumb_bytes(payload, max_bytes=max_bytes)
+    if out is not payload and out[:2] == b"\xff\xd8":
+        fn = filename or "cover.jpg"
+        if not fn.lower().endswith((".jpg", ".jpeg")):
+            stem = fn.rsplit(".", 1)[0] if "." in fn else fn
+            fn = f"{stem}.jpg"
+        return fn, out, "image/jpeg"
+    return filename, out, mime
 
 
 def build_upload_media_payload(
@@ -680,6 +781,11 @@ class MediaClient:
     def upload_ting_file(self, kind: str, filename: str, payload: bytes, mime: str,
                          *, timeout: int | None = None, tries: int | None = None) -> str | None:
         big = kind != "thumb"
+        if not big and payload:
+            orig_len = len(payload)
+            filename, payload, mime = prepare_thumb_upload(filename, payload, mime)
+            if len(payload) < orig_len:
+                self.log(f"  thumb compress: {orig_len // 1024}KB -> {len(payload) // 1024}KB")
         eff_timeout = timeout if timeout is not None else (900 if big else 180)
         eff_tries = tries if tries is not None else (2 if big else 6)
         files = {"file": (filename, payload, mime)}
@@ -696,7 +802,11 @@ class MediaClient:
                 j = json.loads(r.text or "{}")
                 if j.get("success") and (j.get("fileId") or j.get("result")):
                     return j.get("fileId") or j.get("result").split("/")[-1]
-                busy = any(tok in (r.text or "") for tok in SLOT_BUSY)
+                txt = r.text or ""
+                if not big and any(tok in txt for tok in THUMB_TOO_LARGE_TOKENS):
+                    self.log(f"  upload {kind} rejected (size): {txt[:90]}")
+                    return None
+                busy = any(tok in txt for tok in SLOT_BUSY)
             except AuthError:
                 raise
             except Exception as ex:
