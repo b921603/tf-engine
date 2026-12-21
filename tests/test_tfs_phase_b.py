@@ -567,6 +567,29 @@ class TestTfsPhaseB(unittest.TestCase):
         self.assertEqual(mime, "image/jpeg")
         self.assertLessEqual(len(data), MC.MAX_THUMB_BYTES)
 
+    def test_prep_audio_handles_non_utf8_ffmpeg_stderr(self):
+        import subprocess as _sp
+        import sys as _sys
+
+        real_run = _sp.run
+        probe_py = (
+            "import sys; sys.stderr.buffer.write("
+            "b'Metadata:\\n  comment: bad \\xc2\\x00 tag\\n  Duration: 00:45:12.34, start: 0.0\\n')"
+        )
+
+        def fake_run(cmd, *a, **kw):
+            return real_run([_sys.executable, "-c", probe_py], *a, **kw)
+
+        with tempfile.TemporaryDirectory() as td:
+            conv = os.path.join(td, "ep1_32k.mp3")
+            with open(conv, "wb") as f:
+                f.write(b"\x00" * 20_000)
+            with mock.patch.object(T, "_audio_tmp_dir", return_value=td), \
+                 mock.patch.object(T, "ffpath", return_value="/usr/bin/ffmpeg"), \
+                 mock.patch.object(_sp, "run", side_effect=fake_run):
+                parts = T.prep_audio("https://example.com/a.mp3", "ep1")
+        self.assertEqual(parts, [(conv, 0, 45 * 60 + 12)])
+
 
 if __name__ == "__main__":
     unittest.main()

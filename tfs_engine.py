@@ -1334,7 +1334,7 @@ def prep_audio(url, key):
         except Exception:
             pass
     import subprocess as sp
-    out = sp.run([ffpath(), "-i", conv], capture_output=True, text=True).stderr
+    out = sp.run([ffpath(), "-i", conv], capture_output=True, encoding="utf-8", errors="replace").stderr
     m = re.search(r"Duration:\s*(\d+):(\d+):(\d+)\.(\d+)", out)
     if not m:
         return []
