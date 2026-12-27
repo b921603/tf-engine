@@ -18,10 +18,11 @@ from __future__ import annotations
 import html
 import io
 import json
+import os
 import re
 import threading
 import time
-from typing import Callable
+from typing import Callable, Mapping
 
 import requests
 
@@ -984,6 +985,66 @@ class MediaClient:
             self.ses.close()
         except Exception:
             pass
+
+
+def load_fleet_accts_env(env: Mapping[str, str] | None = None) -> dict[str, dict[str, str]]:
+    """Parse optional single-secret FLEET_ACCTS_JSON mapping acct -> {user, password, cookie}.
+
+    Returns {} cleanly when unset or malformed so legacy per-account env vars remain 100% intact.
+    """
+    src = os.environ if env is None else env
+    raw = (src.get("FLEET_ACCTS_JSON") or "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for k, v in parsed.items():
+        if not isinstance(k, str) or not isinstance(v, dict):
+            continue
+        acct = k.strip().lower()
+        if not acct:
+            continue
+        user = str(v.get("user") or v.get("svc_user") or v.get("username") or "").strip()
+        pwd = str(v.get("pass") or v.get("password") or v.get("svc_pass") or "").strip()
+        cookie = str(v.get("cookie") or v.get("podcast_cookie") or "").strip()
+        out[acct] = {"user": user, "password": pwd, "cookie": cookie}
+    return out
+
+
+def resolve_account_creds(
+    acct: str = "main",
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str, str]:
+    """Resolve (user, password, cookie) for an account.
+
+    100% backward-compatible with individual env vars (SVC_USER/SVC_PASS/PODCAST_COOKIE,
+    SVC_USER__{ACCT}/SVC_PASS__{ACCT}, {ACCT}_SVC_USER/{ACCT}_SVC_PASS) while transparently
+    supporting the optional consolidated FLEET_ACCTS_JSON secret.
+    """
+    src = os.environ if env is None else env
+    acct_norm = (acct or "main").strip().lower() or "main"
+    if acct_norm == "main":
+        u = (src.get("SVC_USER") or "").strip()
+        p = (src.get("SVC_PASS") or "").strip()
+        ck = (src.get("PODCAST_COOKIE") or "").strip()
+    else:
+        up = acct_norm.upper()
+        u = (src.get(f"SVC_USER__{up}") or src.get(f"{up}_SVC_USER") or "").strip()
+        p = (src.get(f"SVC_PASS__{up}") or src.get(f"{up}_SVC_PASS") or "").strip()
+        ck = (src.get(f"PODCAST_COOKIE__{up}") or src.get(f"{up}_PODCAST_COOKIE") or "").strip()
+    if not (u and p) or (acct_norm == "main" and not ck):
+        accts = load_fleet_accts_env(src)
+        rec = accts.get(acct_norm)
+        if isinstance(rec, dict):
+            u = u or rec.get("user", "")
+            p = p or rec.get("password", "")
+            ck = ck or rec.get("cookie", "")
+    return u, p, ck
 
 
 EudicClient = MediaClient
