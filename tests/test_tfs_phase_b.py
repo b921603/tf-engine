@@ -590,6 +590,30 @@ class TestTfsPhaseB(unittest.TestCase):
                 parts = T.prep_audio("https://example.com/a.mp3", "ep1")
         self.assertEqual(parts, [(conv, 0, 45 * 60 + 12)])
 
+    def test_eudic_slots_v4_slots_state_and_main_fast_lane(self):
+        import base64 as _b64
+        import eudic_slots as ES
+
+        calls = []
+
+        def fake_req(method, url, token, payload=None, timeout=40):
+            calls.append((method, url, payload))
+            if method == "GET":
+                body = {"v": 2, "acct": "main", "slots": [], "leases": [
+                    {"lease_id": "L-ob-1", "owner": "ob", "acct": "main", "slots_reserved": 4, "exp": time.time() + 600}
+                ]}
+                return _Resp(200, json.dumps({"sha": "s1", "content": _b64.b64encode(json.dumps(body).encode()).decode()}))
+            return _Resp(200, "{}")
+
+        with mock.patch.object(ES, "_req", side_effect=fake_req):
+            sid = ES.claim("tff", "ep1.mp3", "tok", wait_min=0, ttl=600)
+        self.assertIsNotNone(sid)
+        self.assertIn("/contents/slots/main.json?ref=slots-state", calls[0][1])
+        self.assertIn("/contents/slots/main.json", calls[1][1])
+        self.assertEqual(calls[1][2]["branch"], "slots-state")
+        self.assertEqual(ES.lease_cap_for("main"), 4)
+        self.assertEqual(ES.lease_cap_for("fleet6591"), 5)
+
 
 if __name__ == "__main__":
     unittest.main()
