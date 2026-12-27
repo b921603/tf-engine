@@ -22,12 +22,45 @@ import os
 import re
 import threading
 import time
-from typing import Callable, Mapping
+import unicodedata
+from typing import Callable, Iterable, Mapping
 
 import requests
 
-BASE = "https://my.eudic.net"
-LOGIN_HOST = "https://dict.eudic.net"
+PLATFORM_PROFILES: dict[str, dict[str, str]] = {
+    "en": {
+        "lang": "en",
+        "base": "https://my.eudic.net",
+        "login_host": "https://dict.eudic.net",
+        "login_url": "https://dict.eudic.net/Account/Login?returnUrl=http://my.eudic.net/Account/Login",
+        "return_url": "http://my.eudic.net/Account/Login",
+        "cookie_domain": ".eudic.net",
+        "cookie_name": "EudicWebSession",
+        "default_desc": "精選英語原聲節目，適合日常精聽與複習。",
+    },
+    "es": {
+        "lang": "es",
+        "base": "https://my.esdict.cn",
+        "login_host": "https://www.esdict.cn",
+        "login_url": "https://www.esdict.cn/Account/Login?returnUrl=https://my.esdict.cn/Account/Login",
+        "return_url": "https://my.esdict.cn/Account/Login",
+        "cookie_domain": ".esdict.cn",
+        "cookie_name": "EudicWebSession",
+        "default_desc": "精選西語原聲節目，適合日常精聽與複習。",
+    },
+}
+
+
+def get_platform_profile(lang: str = "en") -> dict[str, str]:
+    """Return platform profile dict for lang ('en' | 'es')."""
+    k = (lang or "en").strip().lower()
+    if k not in PLATFORM_PROFILES:
+        raise ValueError(f"unsupported platform lang: {lang!r}")
+    return dict(PLATFORM_PROFILES[k])
+
+
+BASE = PLATFORM_PROFILES["en"]["base"]
+LOGIN_HOST = PLATFORM_PROFILES["en"]["login_host"]
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 WAF_GAP = 2.4
 GAP_READ = 0.8
@@ -60,9 +93,112 @@ class SlotBusyError(Exception):
     """Remote account 5-slot processing pool is full."""
 
 
+class ChannelWriteGuardError(PermissionError):
+    """Refused write to a protected or unmanaged channel/group ID."""
+
+
+def parse_channel_id_set(raw) -> set[str]:
+    """Parse channel/group IDs from comma/whitespace/semicolon strings, JSON, or iterables."""
+    out: set[str] = set()
+    if raw is None:
+        return out
+    if isinstance(raw, (set, frozenset, list, tuple)):
+        for item in raw:
+            if isinstance(item, dict):
+                for k in ("cid", "gid", "id", "uuid", "channel_id", "Id"):
+                    v = str(item.get(k) or "").strip().lower()
+                    if v:
+                        out.add(v)
+            else:
+                v = str(item or "").strip().lower()
+                if v:
+                    out.add(v)
+        return out
+    if isinstance(raw, dict):
+        for k in ("channel_ids", "managed_ids", "protected_ids", "ids", "channels", "groups"):
+            sub = raw.get(k)
+            if isinstance(sub, dict):
+                for ck in sub.keys():
+                    v = str(ck or "").strip().lower()
+                    if v and not v.startswith("_"):
+                        out.add(v)
+            elif isinstance(sub, (list, set, tuple)):
+                out |= parse_channel_id_set(sub)
+        return out
+    s = str(raw).strip()
+    if not s:
+        return out
+    if s[0] in "[{":
+        try:
+            return parse_channel_id_set(json.loads(s))
+        except Exception:
+            pass
+    for tok in re.split(r"[\s,;]+", s):
+        t = tok.strip().strip('"').strip("'").lower()
+        if t:
+            out.add(t)
+    return out
+
+
+def load_managed_channel_ids(path: str | None = None, *, extra: Iterable[str] | None = None,
+                             env: Mapping[str, str] | None = None) -> set[str]:
+    """Load managed channel/group allowlist from state/managed_channels.json + env MANAGED_CHANNEL_IDS."""
+    src = os.environ if env is None else env
+    out = parse_channel_id_set(src.get("MANAGED_CHANNEL_IDS", ""))
+    if path and os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            out |= parse_channel_id_set(data)
+        except Exception:
+            pass
+    if extra is not None:
+        out |= parse_channel_id_set(list(extra))
+    return out
+
+
+def assert_writable_channel(
+    cid: str,
+    managed_ids=None,
+    protected_ids=None,
+    *,
+    action: str = "write",
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Hard write guard: refuses empty IDs, any PROTECTED_CHANNEL_IDS hit, or non-managed IDs.
+
+    Never echoes protected channel IDs in error messages to prevent stdout/log leakage.
+    """
+    cid_norm = str(cid or "").strip().lower()
+    if not cid_norm:
+        raise ChannelWriteGuardError(f"REFUSED {action}: empty channel id")
+    src = os.environ if env is None else env
+    if protected_ids is None:
+        prot_set = parse_channel_id_set(src.get("PROTECTED_CHANNEL_IDS", ""))
+    else:
+        prot_set = parse_channel_id_set(protected_ids)
+    if cid_norm in prot_set:
+        raise ChannelWriteGuardError(f"REFUSED {action}: target channel is in PROTECTED_CHANNEL_IDS")
+    if managed_ids is not None:
+        mgmt_set = parse_channel_id_set(managed_ids)
+        if cid_norm not in mgmt_set:
+            raise ChannelWriteGuardError(
+                f"REFUSED {action}: target channel is not in managed_channels allowlist"
+            )
+    return cid_norm
+
+
 def norm_text(s: str) -> str:
-    """Normalize media title/name for comparison."""
-    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (s or "").lower())
+    """Normalize media title/name for comparison (Unicode-safe for EN/ES/CJK)."""
+    nfc = unicodedata.normalize("NFC", s or "").lower()
+    return re.sub(r"[\W_]+", "", nfc, flags=re.UNICODE)
+
+
+def ascii_slug_fold(s: str) -> str:
+    """NFKD diacritic-stripping ASCII fold for safe slugs/filenames (e.g. 'Español con Juan' -> 'espanol_con_juan')."""
+    nfkd = unicodedata.normalize("NFKD", s or "")
+    stripped = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", "_", stripped.lower()).strip("_")
 
 
 def is_processing_box(box_html: str) -> bool:
@@ -174,7 +310,7 @@ def parse_banned_response(val) -> bool:
     return False
 
 
-def clean_public_text(raw: str, fallback: str = "", max_len: int = 280) -> str:
+def clean_public_text(raw: str, fallback: str = "", max_len: int = 280, lang: str = "en") -> str:
     """Sanitize public channel/group text: strip HTML/CDATA/URLs and banned tokens."""
     s = raw or ""
     s = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", s, flags=re.S)
@@ -194,7 +330,8 @@ def clean_public_text(raw: str, fallback: str = "", max_len: int = 280) -> str:
         s = (cut if len(cut) >= max_len // 2 else s[:max_len].strip()).rstrip(",;:") + "…"
     if len(s) < 8 or BANNED_DESC_RE.search(s):
         fb = BANNED_DESC_RE.sub("", fallback or "").strip()
-        return fb or "精選英語原聲節目，適合日常精聽與複習。"
+        default_desc = PLATFORM_PROFILES.get((lang or "en").strip().lower(), PLATFORM_PROFILES["en"])["default_desc"]
+        return fb or default_desc
     return s
 
 
@@ -536,26 +673,41 @@ def req_json_with(
     raise last_err or RuntimeError("unreachable")
 
 
-def login_password(user: str, password: str, *, base: str = BASE, login_host: str = LOGIN_HOST,
-                   timeout: int = 45) -> str:
+def login_password(
+    user: str,
+    password: str,
+    *,
+    base: str | None = None,
+    login_host: str | None = None,
+    return_url: str | None = None,
+    cookie_domain: str | None = None,
+    cookie_name: str | None = None,
+    lang: str = "en",
+    timeout: int = 45,
+) -> str:
     """Authenticate with username/password on a fresh Session; returns verified Cookie header."""
     if not user or not password:
         raise AuthError("missing login credentials")
+    profile = get_platform_profile(lang)
+    eff_login_host = (login_host or profile["login_host"]).rstrip("/")
+    eff_return_url = return_url or profile["return_url"]
+    eff_cookie_dom = (cookie_domain or profile["cookie_domain"]).lstrip(".").lower()
+    eff_cookie_name = cookie_name or profile["cookie_name"]
     s = requests.Session()
     try:
-        s.headers.update({**UA, "Referer": f"{login_host}/account/login"})
+        s.headers.update({**UA, "Referer": f"{eff_login_host}/account/login"})
         s.get(
-            f"{login_host}/account/login",
-            params={"returnUrl": "http://my.eudic.net/Account/Login"},
+            f"{eff_login_host}/account/login",
+            params={"returnUrl": eff_return_url},
             timeout=timeout,
         )
         s.post(
-            f"{login_host}/Account/Login",
-            params={"returnUrl": "http://my.eudic.net/Account/Login"},
+            f"{eff_login_host}/Account/Login",
+            params={"returnUrl": eff_return_url},
             data={
                 "UserName": user,
                 "Password": password,
-                "returnUrl": "http://my.eudic.net/Account/Login",
+                "returnUrl": eff_return_url,
                 "RememberMe": "true",
             },
             timeout=timeout,
@@ -564,11 +716,11 @@ def login_password(user: str, password: str, *, base: str = BASE, login_host: st
         ck = {
             c.name: c.value
             for c in s.cookies
-            if (c.domain or "").endswith("eudic.net")
+            if (c.domain or "").lower().endswith(eff_cookie_dom)
             and c.name not in ("__cf_bm", "cf_clearance", "__cf_chl")
         }
         raw = "; ".join(f"{k}={v}" for k, v in sorted(ck.items()))
-        if "EudicWebSession" not in raw:
+        if eff_cookie_name not in raw:
             raise RuntimeError("login did not yield session cookie")
         return raw
     finally:
@@ -584,24 +736,31 @@ class MediaClient:
     def __init__(
         self,
         *,
-        base: str = BASE,
-        login_host: str = LOGIN_HOST,
+        base: str | None = None,
+        login_host: str | None = None,
         cookie: str = "",
         user: str = "",
         password: str = "",
         gap_write: float = WAF_GAP,
         gap_read: float = GAP_READ,
+        lang: str = "en",
         log_fn: Callable[[str], None] | None = None,
         on_cookie_refreshed: Callable[[str], None] | None = None,
+        managed_ids=None,
+        protected_ids=None,
     ):
-        self.base = base.rstrip("/")
-        self.login_host = login_host.rstrip("/")
+        self.profile = get_platform_profile(lang)
+        self.lang = self.profile["lang"]
+        self.base = (base or self.profile["base"]).rstrip("/")
+        self.login_host = (login_host or self.profile["login_host"]).rstrip("/")
         self.user = user
         self.password = password
         self.gap_write = gap_write
         self.gap_read = gap_read
         self.log = log_fn or (lambda m: None)
         self.on_cookie_refreshed = on_cookie_refreshed
+        self.managed_ids = managed_ids
+        self.protected_ids = protected_ids
         self._req_lock = threading.Lock()
         self._relogin_lock = threading.Lock()
         self._last_req = [0.0]
@@ -746,7 +905,13 @@ class MediaClient:
                         return raw_ck
                 except Exception:
                     self.log("cookie verify failed -> password login")
-            new_ck = login_password(self.user, self.password, base=self.base, login_host=self.login_host)
+            new_ck = login_password(
+                self.user,
+                self.password,
+                base=self.base,
+                login_host=self.login_host,
+                lang=self.lang,
+            )
             self.set_cookie(new_ck)
             j = self.req_json(
                 "GET",
@@ -816,8 +981,18 @@ class MediaClient:
                 time.sleep(45 if busy else min(3 + 3 * i, 18))
         return None
 
+    def _guard_channel(self, cid: str, action: str) -> None:
+        assert_writable_channel(
+            cid,
+            managed_ids=self.managed_ids,
+            protected_ids=self.protected_ids,
+            action=action,
+        )
+
     def upload_private_media(self, payload: dict, timeout: int = 120) -> tuple[bool, str]:
         """Single-shot POST to /ting/uploadprivatemedia (never blind-retries HTTP 500)."""
+        cid = str((payload or {}).get("channelId") or "")
+        self._guard_channel(cid, "upload_private_media")
         r = self.req(
             "POST",
             f"{self.base}/ting/uploadprivatemedia",
@@ -874,6 +1049,7 @@ class MediaClient:
         return out
 
     def move_media_to_top(self, cid: str, mid: str) -> bool:
+        self._guard_channel(cid, "move_media_to_top")
         r = self.req(
             "POST",
             f"{self.base}/ting/MoveMedia2Top",
@@ -884,6 +1060,7 @@ class MediaClient:
         return r.status_code == 200 and '"success":true' in (r.text or "").replace(" ", "")
 
     def order_private_media(self, cid: str, mids: list[str], style: str = "brackets") -> bool:
+        self._guard_channel(cid, "order_private_media")
         if not mids:
             return True
         if style == "brackets":
@@ -893,13 +1070,26 @@ class MediaClient:
         r = self.req("POST", f"{self.base}/ting/OrderPriveteMedia", data=data, timeout=120)
         return r.status_code == 200 and '"success":true' in (r.text or "").replace(" ", "")
 
-    def delete_private_media(self, mid: str) -> bool:
+    def delete_private_media(self, mid: str, cid: str | None = None) -> bool:
+        if cid is not None:
+            self._guard_channel(cid, "delete_private_media")
         r = self.req(
             "POST",
             f"{self.base}/ting/DeletePriveteMedia",
             data=[("mediaIds", mid)],
             timeout=60,
             tries=2,
+        )
+        return r.status_code == 200 and '"success":true' in (r.text or "").replace(" ", "")
+
+    def delete_private_channel(self, cid: str) -> bool:
+        self._guard_channel(cid, "delete_private_channel")
+        r = self.req(
+            "POST",
+            f"{self.base}/ting/DeletePrivateChannel",
+            data={"channelId": cid},
+            timeout=60,
+            tries=1,
         )
         return r.status_code == 200 and '"success":true' in (r.text or "").replace(" ", "")
 
@@ -917,6 +1107,7 @@ class MediaClient:
 
     def batch_ai_subtitle(self, cid: str, mids: list[str]) -> bool:
         """Queue server-side AI subtitles via verified jQuery mediaIds[] contract (VIP only)."""
+        self._guard_channel(cid, "batch_ai_subtitle")
         if not mids:
             return True
         r = self.req(
@@ -930,6 +1121,9 @@ class MediaClient:
         return r.status_code == 200 and '"success":true' in flat
 
     def add_channels_to_group(self, gid: str, channel_ids: list[str]) -> bool:
+        self._guard_channel(gid, "add_channels_to_group")
+        for c in (channel_ids or []):
+            self._guard_channel(c, "add_channels_to_group:member")
         r = self.req(
             "POST",
             f"{self.base}/ting/AddChannelsToPrivateGroup",
@@ -955,6 +1149,7 @@ class MediaClient:
         channel_type: str = "",
         itemtype: int | None = None,
     ) -> bool:
+        self._guard_channel(cid, "update_private_channel")
         qs = f"?itemtype={itemtype}" if itemtype is not None else ""
         # Group updates (?itemtype=7) reliably accept 'id' first; regular channels accept 'channelId'/'id'
         keys = ("id", "channelId") if itemtype == 7 else ("channelId", "id")
