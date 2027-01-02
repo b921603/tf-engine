@@ -190,7 +190,7 @@ def assert_writable_channel(
 
 def norm_text(s: str) -> str:
     """Normalize media title/name for comparison (Unicode-safe for EN/ES/CJK)."""
-    nfc = unicodedata.normalize("NFC", s or "").lower()
+    nfc = unicodedata.normalize("NFC", html.unescape(s or "")).lower()
     return re.sub(r"[\W_]+", "", nfc, flags=re.UNICODE)
 
 

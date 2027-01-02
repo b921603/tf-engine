@@ -353,7 +353,7 @@ def ensure_channel_cover(cid, name, pre_fid=""):
         cur = ch.get("Thumb") or ch.get("ThumbUrl") or ""
         if cur and "default.png" not in cur:
             return True
-        nm0 = ch.get("Name") or name
+        nm0 = html.unescape(ch.get("Name") or name)
         ct0 = str(ch.get("ChannelType") or "")
         de0 = html.unescape(ch.get("Description") or TFS_DESC)
 
@@ -398,7 +398,7 @@ def ensure_group_cover(gid, grp=None, pre_fid=""):
         cur = grp.get("Thumb") or grp.get("ThumbUrl") or ""
         if cur and "default.png" not in cur:
             return True
-        nm0 = grp.get("Name") or TFS_GROUP
+        nm0 = html.unescape(grp.get("Name") or TFS_GROUP)
         _ct = grp.get("ChannelType")
         ct0 = str(_ct) if _ct is not None and str(_ct) != "" else "2"
         de0 = html.unescape(grp.get("Description") or TFS_GROUP_DESC)
@@ -492,7 +492,8 @@ def ensure_group():
         gl = (req_json("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
                        data="", timeout=40, expect_key="channelList")
               .get("channelList", {}).get("UploadedChannels") or [])
-        grp = next((c for c in gl if c.get("Name") == TFS_GROUP), None)
+        want_grp = html.unescape(TFS_GROUP)
+        grp = next((c for c in gl if html.unescape(c.get("Name") or "") == want_grp), None)
         created_fid = ""
         if not grp:
             created_fid = _upload_channel_cover()
@@ -509,18 +510,42 @@ def ensure_group():
                               "description": TFS_GROUP_DESC}, timeout=40)
                 log(f"  group create(fallback): {r.status_code} {(r.text or '')[:60]}")
                 created_fid = ""
+                create_bad = (r.status_code != 200
+                              or '"success":false' in (r.text or "").replace(" ", ""))
+            created_gid = ""
+            if not create_bad:
+                try:
+                    rj_c = r.json() if hasattr(r, "json") else None
+                    if not isinstance(rj_c, dict):
+                        rj_c = json.loads(r.text or "{}")
+                    if isinstance(rj_c, dict) and rj_c.get("success") is not False:
+                        created_gid = str(rj_c.get("channelId") or "").strip()
+                except Exception:
+                    pass
             time.sleep(GAP)
             gl = (req_json("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
                            data="", timeout=40, expect_key="channelList")
                   .get("channelList", {}).get("UploadedChannels") or [])
-            grp = next((c for c in gl if c.get("Name") == TFS_GROUP), None)
+            grp = (
+                next((c for c in gl if created_gid and c.get("Id") == created_gid), None)
+                or next((c for c in gl if html.unescape(c.get("Name") or "") == want_grp), None)
+            )
+            if not grp and created_gid:
+                grp = {
+                    "Id": created_gid,
+                    "Name": want_grp,
+                    "ChannelType": "2",
+                    "Description": TFS_GROUP_DESC,
+                    "Thumb": "",
+                    "TotalMediaCount": 0,
+                }
             if not grp:
                 log("  group create failed — skip (retry next pass)")
                 return
         gid = grp["Id"]
         ensure_group_cover(gid, grp=grp, pre_fid=created_fid)
         chans = [c for c in channel_list()
-                 if c.get("Name", "").startswith("The Tim Ferriss Show")]
+                 if html.unescape(c.get("Name") or "").startswith("The Tim Ferriss Show")]
         # AddChannelsToPrivateGroup REWRITES the group's member order to match
         # the given channelIds sequence (proven 2026-11-19: a re-bind flipped
         # the group into exactly that order). channel_list() returns a dynamic
@@ -2104,7 +2129,8 @@ def enforce_group_order():
         gl = (req_json("POST", f"{EUDIC}/ting/GetPrivateGroups?withDefault=false",
                        data="", timeout=40, expect_key="channelList")
               .get("channelList", {}).get("UploadedChannels") or [])
-        grp = next((c for c in gl if c.get("Name") == TFS_GROUP), None)
+        want_grp = html.unescape(TFS_GROUP)
+        grp = next((c for c in gl if html.unescape(c.get("Name") or "") == want_grp), None)
         if not grp:
             log("  group order: group not found — skip")
             return

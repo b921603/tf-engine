@@ -614,6 +614,42 @@ class TestTfsPhaseB(unittest.TestCase):
         self.assertEqual(ES.lease_cap_for("main"), 4)
         self.assertEqual(ES.lease_cap_for("fleet6591"), 5)
 
+    def test_html_unescape_norm_text_and_group_matching(self):
+        import media_core as MC
+
+        self.assertEqual(MC.norm_text("Sean Carroll&#39;s Mindscape"), MC.norm_text("Sean Carroll's Mindscape"))
+        self.assertNotIn("39", MC.norm_text("Sean Carroll&#39;s"))
+
+        old_grp = T.TFS_GROUP
+        T.TFS_GROUP = "Tim's Show"
+        updated_names = []
+        bound = []
+
+        def fake_req(method, url, **kw):
+            if "UpdatePrivateChannel" in url:
+                updated_names.append((kw.get("data") or {}).get("name"))
+                return _Resp(200, '{"success":true}')
+            if "AddChannelsToPrivateGroup" in url:
+                bound.append(kw.get("data"))
+                return _Resp(200, '{"success":true}')
+            return _Resp(200, '{"success":true}')
+
+        try:
+            grp_html = {"Id": "g-esc", "Name": "Tim&#39;s Show", "TotalMediaCount": 0, "Thumb": ""}
+            grp_ok = {"Id": "g-esc", "Name": "Tim&#39;s Show", "TotalMediaCount": 0, "Thumb": "https://cdn/ok.jpg"}
+            with mock.patch.object(T, "req_json", side_effect=[
+                {"channelList": {"UploadedChannels": [grp_html]}},
+                {"channelList": {"UploadedChannels": [grp_ok]}},
+            ]), \
+                 mock.patch.object(T, "_upload_channel_cover", return_value="fid-1"), \
+                 mock.patch.object(T, "channel_list", return_value=[{"Id": "c1", "Name": "The Tim Ferriss Show #001-100"}]), \
+                 mock.patch.object(T, "req", side_effect=fake_req):
+                T.ensure_group()
+            self.assertEqual(updated_names, ["Tim's Show"])
+            self.assertEqual(len(bound), 1)
+        finally:
+            T.TFS_GROUP = old_grp
+
 
 if __name__ == "__main__":
     unittest.main()
