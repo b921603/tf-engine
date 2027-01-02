@@ -2586,34 +2586,124 @@ def _scan_channel_live(cid, max_pages=50):
     return out
 
 
-def job_audit(limit=0):
-    """Live full-channel fidelity audit across all TFS channels (no rotate_cache dependency)."""
+def _resolve_audit_shard(shard_index=None, shard_total=None):
+    """Resolve (shard_index, shard_total) from explicit args or AUDIT_SHARD_* env."""
+    if shard_index is None:
+        raw_i = os.environ.get("AUDIT_SHARD_INDEX", "").strip()
+        shard_index = int(raw_i) if raw_i else 0
+    else:
+        shard_index = int(shard_index)
+    if shard_total is None:
+        raw_t = os.environ.get("AUDIT_SHARD_TOTAL", "").strip()
+        shard_total = int(raw_t) if raw_t else 1
+    else:
+        shard_total = int(shard_total)
+    if shard_total < 1:
+        raise ValueError(f"shard_total must be >= 1, got {shard_total}")
+    if not (0 <= shard_index < shard_total):
+        raise ValueError(f"shard_index {shard_index} out of range [0, {shard_total})")
+    return shard_index, shard_total
+
+
+def _shard_channels(chans, shard_index=0, shard_total=1):
+    """Deterministic disjoint partition of sorted channels across shard_total shards."""
+    shard_index, shard_total = _resolve_audit_shard(shard_index, shard_total)
+    if shard_total == 1:
+        return list(chans)
+    return [c for i, c in enumerate(chans) if i % shard_total == shard_index]
+
+
+def _format_audit_item(cat, item):
+    """Render one non-PII anomaly row for structured stdout logging."""
+    if not isinstance(item, dict):
+        return f"  - {item}"
+    ch = item.get("channel") or "?"
+    mid = (item.get("mid") or "")[:8] or "--------"
+    title = item.get("title") or ""
+    extra = ""
+    if cat == "lrc_drift":
+        extra = f" | want={item.get('want')} got={item.get('got')}"
+    elif cat == "visible_ts":
+        extra = f" | lines={item.get('lines')}"
+    elif cat == "missing" and item.get("status") is not None:
+        extra = f" | http={item.get('status')}"
+    return f"  - [{ch}] {mid} | {title}{extra}"
+
+
+def _log_audit_report(n, bad, prefix="audit"):
+    """Emit structured category summary + non-PII anomaly breakdown to stdout."""
+    summary = n.get("summary") or {}
+    counts = summary.get("counts") or {
+        k: len(n.get(k) or [])
+        for k in ("missing", "no_cover", "lrc_drift", "visible_ts", "no_desc")
+    }
+    log(
+        f"{prefix} summary: checked={n['checked']}/{n['total_live']} "
+        f"truncated={bool(summary.get('truncated'))} bad={bad} "
+        f"(missing={counts['missing']}, no_cover={counts['no_cover']}, "
+        f"lrc_drift={counts['lrc_drift']}, visible_ts={counts['visible_ts']}, "
+        f"no_desc={counts['no_desc']})"
+    )
+    log(f"{prefix} summary_json: {json.dumps(summary, ensure_ascii=False)}")
+    if not bad:
+        log(f"{prefix} detail: clean (0 anomalies)")
+        return
+    for cat in ("missing", "no_cover", "lrc_drift", "visible_ts", "no_desc"):
+        rows = n.get(cat) or []
+        if not rows:
+            continue
+        log(f"{prefix} detail [{cat}] ({len(rows)}):")
+        for item in rows:
+            log(_format_audit_item(cat, item))
+
+
+def job_audit(limit=0, shard_index=None, shard_total=None, budget=None):
+    """Live full-channel fidelity audit across TFS channels (supports deterministic sharding)."""
+    t0 = time.time()
+    s_idx, s_tot = _resolve_audit_shard(shard_index, shard_total)
+    budget = int(budget) if budget else int(os.environ.get("AUDIT_BUDGET", "").strip() or "3200")
+    tag = f"audit[{s_idx}/{s_tot}]" if s_tot > 1 else "audit"
     rc = rj(art_path("rotate_cache.json"), {}) or {}
-    n = {"checked": 0, "total_live": 0, "channels": {}, "lrc_drift": [],
-         "visible_ts": [], "no_desc": [], "no_cover": [], "missing": []}
+    all_chans = tfs_channels()
+    my_chans = _shard_channels(all_chans, s_idx, s_tot)
+    n = {
+        "shard": {"index": s_idx, "total": s_tot},
+        "checked": 0,
+        "total_live": 0,
+        "channels": {},
+        "lrc_drift": [],
+        "visible_ts": [],
+        "no_desc": [],
+        "no_cover": [],
+        "missing": [],
+    }
     live_rows = []
-    for a_, b_, c in tfs_channels():
+    for a_, b_, c in my_chans:
         label = ch_name(a_, b_)
         rows = _scan_channel_live(c)
         n["channels"][label] = len(rows)
         for title, mid, nocov in rows:
             if nocov:
-                n["no_cover"].append({"channel": label, "title": title})
+                n["no_cover"].append({"channel": label, "mid": mid[:8], "title": title})
             live_rows.append((label, c, title, mid))
     n["total_live"] = len(live_rows)
-    log(f"audit live scan: {len(n['channels'])} channels, total={n['total_live']}, no_cover={len(n['no_cover'])}")
+    log(
+        f"{tag} live scan: {len(n['channels'])}/{len(all_chans)} channels "
+        f"{list(n['channels'].keys())}, total={n['total_live']}, no_cover={len(n['no_cover'])}"
+    )
 
-    t0 = time.time()
-    budget = 2700
+    truncated = False
     for i, (label, cid, title, mid) in enumerate(live_rows):
         if limit and i >= limit:
+            truncated = i < len(live_rows)
             break
         if time.time() - t0 > budget:
-            log("audit budget reached")
+            truncated = True
+            log(f"{tag} budget reached at {n['checked']}/{n['total_live']}")
             break
         stt, txt = get_edit_page(cid, mid)
         if stt != 200 or not txt or len(txt) < 3000:
-            n["missing"].append(f"[{label}] {title}")
+            n["missing"].append({"channel": label, "mid": mid[:8], "title": title, "status": stt})
             continue
         info = parse_edit_page(txt)
         n["checked"] += 1
@@ -2627,26 +2717,55 @@ def job_audit(limit=0):
             info = parse_edit_page(txt) if stt == 200 and txt else {}
             got = len(lrc_sentences(info.get("lrc", "")))
         if want >= 5 and abs(got - want) / max(want, 1) > 0.05:
-            n["lrc_drift"].append({"title": title, "want": want, "got": got})
-        bad = [b for b in lrc_sentences(info.get("lrc", ""))[:200] if FINE_TS.match(b)]
-        if bad:
-            n["visible_ts"].append({"title": title, "lines": bad[:3]})
+            n["lrc_drift"].append({
+                "channel": label, "mid": mid[:8], "title": title,
+                "want": want, "got": got,
+            })
+        vis_bad = [b for b in lrc_sentences(info.get("lrc", ""))[:200] if FINE_TS.match(b)]
+        if vis_bad:
+            n["visible_ts"].append({
+                "channel": label, "mid": mid[:8], "title": title, "lines": vis_bad[:3],
+            })
         if MARK not in (info.get("desc") or ""):
-            n["no_desc"].append(title)
+            n["no_desc"].append({"channel": label, "mid": mid[:8], "title": title})
         time.sleep(0.3)
     bad = sum(len(v) for v in (n["lrc_drift"], n["visible_ts"],
                                n["no_desc"], n["no_cover"], n["missing"]))
-    body = (f"🔬 每月漂移稽核 {time.strftime('%F %T')}\n"
+    n["audited_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    n["summary"] = {
+        "shard_index": s_idx,
+        "shard_total": s_tot,
+        "channels_count": len(n["channels"]),
+        "total_channels": len(all_chans),
+        "checked": n["checked"],
+        "total_live": n["total_live"],
+        "truncated": truncated,
+        "bad_total": bad,
+        "channels": dict(n["channels"]),
+        "counts": {
+            "missing": len(n["missing"]),
+            "no_cover": len(n["no_cover"]),
+            "lrc_drift": len(n["lrc_drift"]),
+            "visible_ts": len(n["visible_ts"]),
+            "no_desc": len(n["no_desc"]),
+        },
+    }
+    _log_audit_report(n, bad, prefix=tag)
+    out_name = f"audit_shard_{s_idx}.json" if s_tot > 1 else "audit.json"
+    wj(art_path(out_name), n)
+    shard_label = f" [shard {s_idx}/{s_tot}]" if s_tot > 1 else ""
+    body = (f"🔬 每月漂移稽核{shard_label} {time.strftime('%F %T')}\n"
             f"活體 {len(n['channels'])} 頻道共 {n['total_live']} 篇｜深檢 {n['checked']}"
-            f"｜LRC 漂移 {len(n['lrc_drift'])}｜可見時間戳 {len(n['visible_ts'])}"
+            + (" ⚠️截斷" if truncated else "")
+            + f"｜LRC 漂移 {len(n['lrc_drift'])}｜可見時間戳 {len(n['visible_ts'])}"
             f"｜缺導讀 {len(n['no_desc'])}｜缺封面 {len(n['no_cover'])}｜缺 {len(n['missing'])}\n"
-            + ("✅ 全綠——頻道忠實度驗證通過。" if not bad else
+            + ("✅ 全綠——頻道忠實度驗證通過。" if not bad and not truncated else
                "⚠️ 有偏差——回對話請 agent 處理：" +
                json.dumps({k: v[:3] for k, v in n.items()
                            if isinstance(v, list) and v}, ensure_ascii=False)[:400]))
-    ntfy("TFF GA: audit", body, prio=4 if bad else 3)
-    wj(art_path("audit.json"), n)
-    log(f"audit done: checked={n['checked']}/{n['total_live']} bad={bad}")
+    ntfy(f"TFF GA: audit{shard_label}", body, prio=4 if (bad or truncated) else 3)
+    log(f"{tag} done: checked={n['checked']}/{n['total_live']} bad={bad} out={out_name}")
+    return n
 
 
 # ─────────────────────────── CLI ───────────────────────────
@@ -2668,6 +2787,9 @@ def main():
     sp = sub.add_parser("keepalive")
     sp = sub.add_parser("audit")
     sp.add_argument("--limit", type=int, default=0)
+    sp.add_argument("--shard-index", type=int, default=None)
+    sp.add_argument("--shard-total", type=int, default=None)
+    sp.add_argument("--budget", type=int, default=0)
     sp = sub.add_parser("subsync")
     sp = sub.add_parser("login")
     sp = sub.add_parser("channels")
@@ -2683,7 +2805,7 @@ def main():
         "bootstrap": lambda: job_bootstrap(a.limit, a.dry_run, a.reverse),
         "rotate": lambda: job_rotate(a.shard, a.budget or None),
         "keepalive": lambda: job_keepalive(),
-        "audit": lambda: job_audit(a.limit),
+        "audit": lambda: job_audit(a.limit, a.shard_index, a.shard_total, a.budget or None),
         "subsync": lambda: job_subsync(),
         "login": lambda: job_login(),
         "channels": lambda: (print(json.dumps(ensure_channels(a.dry_run),

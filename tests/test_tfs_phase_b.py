@@ -650,6 +650,162 @@ class TestTfsPhaseB(unittest.TestCase):
         finally:
             T.TFS_GROUP = old_grp
 
+    def test_audit_channel_sharding_disjoint_and_full_coverage(self):
+        chans = [(i * 100 + 1, (i + 1) * 100, f"cid-{i}") for i in range(9)]
+
+        # 2-shard partition: disjoint, union == 100% of 9 channels (5 + 4)
+        s0 = T._shard_channels(chans, 0, 2)
+        s1 = T._shard_channels(chans, 1, 2)
+        self.assertEqual(len(s0), 5)
+        self.assertEqual(len(s1), 4)
+        self.assertEqual(set(s0) & set(s1), set())
+        self.assertEqual(set(s0) | set(s1), set(chans))
+
+        # 3-shard partition: disjoint, union == 100%
+        parts3 = [T._shard_channels(chans, idx, 3) for idx in range(3)]
+        flat3 = [c for p in parts3 for c in p]
+        self.assertEqual(len(flat3), len(chans))
+        self.assertEqual(set(flat3), set(chans))
+
+        # Single-shard default backward compatibility
+        self.assertEqual(T._shard_channels(chans, 0, 1), chans)
+
+        # More shards than channels yields empty tail shards cleanly
+        parts12 = [T._shard_channels(chans, idx, 12) for idx in range(12)]
+        self.assertEqual(sum(len(p) for p in parts12), 9)
+        self.assertEqual(parts12[11], [])
+
+        # Env resolution & validation
+        with mock.patch.dict(os.environ, {"AUDIT_SHARD_INDEX": "1", "AUDIT_SHARD_TOTAL": "2"}, clear=False):
+            self.assertEqual(T._resolve_audit_shard(), (1, 2))
+            self.assertEqual(T._resolve_audit_shard(0, 2), (0, 2))
+        with mock.patch.dict(os.environ, {"AUDIT_SHARD_INDEX": "", "AUDIT_SHARD_TOTAL": ""}, clear=False):
+            self.assertEqual(T._resolve_audit_shard(), (0, 1))
+        with self.assertRaises(ValueError):
+            T._resolve_audit_shard(0, 0)
+        with self.assertRaises(ValueError):
+            T._resolve_audit_shard(2, 2)
+        with self.assertRaises(ValueError):
+            T._resolve_audit_shard(-1, 2)
+
+    def test_job_audit_sharded_and_single_report_and_stdout(self):
+        import io as _io
+        from contextlib import redirect_stdout
+
+        all_chans = [
+            (1, 100, "cid-0"),
+            (101, 200, "cid-1"),
+            (201, 300, "cid-2"),
+        ]
+        scan_map = {
+            "cid-0": [
+                ("#001 Clean", "aaaa1111-0000-0000-0000-000000000001", False),
+                ("#002 Drift", "bbbb2222-0000-0000-0000-000000000002", True),
+            ],
+            "cid-1": [
+                ("#101 VisTs", "cccc3333-0000-0000-0000-000000000003", False),
+            ],
+            "cid-2": [
+                ("#201 Missing", "dddd4444-0000-0000-0000-000000000004", False),
+            ],
+        }
+        pad = "x" * 3200
+        page_map = {
+            ("cid-0", "aaaa1111-0000-0000-0000-000000000001"): (200, "CLEAN" + pad),
+            ("cid-0", "bbbb2222-0000-0000-0000-000000000002"): (200, "DRIFT" + pad),
+            ("cid-1", "cccc3333-0000-0000-0000-000000000003"): (200, "VISTS" + pad),
+            ("cid-2", "dddd4444-0000-0000-0000-000000000004"): (404, ""),
+        }
+
+        def fake_parse(txt):
+            if txt.startswith("CLEAN"):
+                return {"lrc": "\n".join(f"[00:0{i}.00]Line {i}" for i in range(6)), "desc": f"Ok {T.MARK}"}
+            if txt.startswith("DRIFT"):
+                return {"lrc": "[00:00.00]Short", "desc": "Missing marker"}
+            return {"lrc": "[00:00.00]00:00 00:01\n[00:01.00]Hi", "desc": f"Ok {T.MARK}"}
+
+        with tempfile.TemporaryDirectory() as td:
+            Path(os.path.join(td, "rotate_cache.json")).write_text(json.dumps({
+                "#001 Clean": {"lrc": "\n".join(f"[00:0{i}.00]Line {i}" for i in range(6))},
+                "#002 Drift": {"lrc": "\n".join(f"[00:0{i}.00]Line {i}" for i in range(10))},
+            }), encoding="utf-8")
+
+            # Shard 0 of 2 -> channels cid-0 and cid-2; writes audit_shard_0.json
+            buf0 = _io.StringIO()
+            with mock.patch.object(T, "art_path", side_effect=lambda name: os.path.join(td, name)), \
+                 mock.patch.object(T, "tfs_channels", return_value=all_chans), \
+                 mock.patch.object(T, "_scan_channel_live", side_effect=lambda c: scan_map[c]), \
+                 mock.patch.object(T, "get_edit_page", side_effect=lambda c, m: page_map[(c, m)]), \
+                 mock.patch.object(T, "parse_edit_page", side_effect=fake_parse), \
+                 mock.patch.object(T, "ntfy"), \
+                 mock.patch.object(T.time, "sleep"), \
+                 redirect_stdout(buf0):
+                res0 = T.job_audit(shard_index=0, shard_total=2)
+
+            p0 = Path(os.path.join(td, "audit_shard_0.json"))
+            self.assertTrue(p0.exists())
+            d0 = json.loads(p0.read_text(encoding="utf-8"))
+            self.assertEqual(d0["shard"], {"index": 0, "total": 2})
+            self.assertEqual(set(d0["channels"].keys()), {
+                "The Tim Ferriss Show #001-100", "The Tim Ferriss Show #201-300"
+            })
+            self.assertEqual(d0["summary"]["counts"], {
+                "missing": 1, "no_cover": 1, "lrc_drift": 1, "visible_ts": 0, "no_desc": 1,
+            })
+            self.assertFalse(d0["summary"]["truncated"])
+            self.assertEqual(res0["summary"]["bad_total"], 4)
+            out0 = buf0.getvalue()
+            self.assertIn("audit[0/2] summary: checked=2/3 truncated=False bad=4", out0)
+            self.assertIn("bbbb2222 | #002 Drift | want=10 got=1", out0)
+            self.assertIn("dddd4444 | #201 Missing | http=404", out0)
+
+            # Shard 1 of 2 -> channel cid-1; writes audit_shard_1.json
+            buf1 = _io.StringIO()
+            with mock.patch.object(T, "art_path", side_effect=lambda name: os.path.join(td, name)), \
+                 mock.patch.object(T, "tfs_channels", return_value=all_chans), \
+                 mock.patch.object(T, "_scan_channel_live", side_effect=lambda c: scan_map[c]), \
+                 mock.patch.object(T, "get_edit_page", side_effect=lambda c, m: page_map[(c, m)]), \
+                 mock.patch.object(T, "parse_edit_page", side_effect=fake_parse), \
+                 mock.patch.object(T, "ntfy"), \
+                 mock.patch.object(T.time, "sleep"), \
+                 redirect_stdout(buf1):
+                res1 = T.job_audit(shard_index=1, shard_total=2)
+
+            p1 = Path(os.path.join(td, "audit_shard_1.json"))
+            self.assertTrue(p1.exists())
+            d1 = json.loads(p1.read_text(encoding="utf-8"))
+            self.assertEqual(list(d1["channels"].keys()), ["The Tim Ferriss Show #101-200"])
+            self.assertEqual(d1["summary"]["counts"]["visible_ts"], 1)
+            self.assertEqual(d1["visible_ts"][0]["mid"], "cccc3333")
+            self.assertEqual(res0["total_live"] + res1["total_live"], 4)
+
+            # Default single shard (0/1) -> backward-compatible audit.json
+            with mock.patch.object(T, "art_path", side_effect=lambda name: os.path.join(td, name)), \
+                 mock.patch.object(T, "tfs_channels", return_value=all_chans), \
+                 mock.patch.object(T, "_scan_channel_live", side_effect=lambda c: scan_map[c]), \
+                 mock.patch.object(T, "get_edit_page", side_effect=lambda c, m: page_map[(c, m)]), \
+                 mock.patch.object(T, "parse_edit_page", side_effect=fake_parse), \
+                 mock.patch.object(T, "ntfy"), \
+                 mock.patch.object(T.time, "sleep"), \
+                 mock.patch.dict(os.environ, {"AUDIT_SHARD_INDEX": "", "AUDIT_SHARD_TOTAL": ""}, clear=False):
+                res_all = T.job_audit()
+
+            self.assertTrue(Path(os.path.join(td, "audit.json")).exists())
+            self.assertEqual(res_all["total_live"], 4)
+            self.assertEqual(res_all["checked"], 3)
+            self.assertEqual(res_all["summary"]["bad_total"], 5)
+
+    def test_audit_workflow_sharded_matrix_cache_and_artifact(self):
+        yml = (REPO / ".github/workflows/audit.yml").read_text(encoding="utf-8")
+        self.assertIn("fail-fast: false", yml)
+        self.assertIn("shard: [0, 1]", yml)
+        self.assertIn("timeout-minutes: 60", yml)
+        self.assertIn("--shard-index ${{ matrix.shard }} --shard-total 2", yml)
+        self.assertIn("actions/cache/save@v5", yml)
+        self.assertIn("actions/upload-artifact@v4", yml)
+        self.assertIn("retention-days: 14", yml)
+        self.assertIn("state/audit_shard_${{ matrix.shard }}.json", yml)
+
 
 if __name__ == "__main__":
     unittest.main()

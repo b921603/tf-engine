@@ -1,6 +1,6 @@
 name: tff-audit
 # Monthly fidelity audit: LRC drift / visible timestamps / missing desc /
-# missing cover fid / missing articles — across all TFS channels.
+# missing cover fid / missing articles — sharded across all TFS channels for 100% coverage.
 on:
   schedule:
     - cron: "3 5 2 * *"
@@ -10,7 +10,11 @@ permissions:
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -21,9 +25,9 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: state
-          key: tff-state-au-${{ github.run_id }}
+          key: tff-state-au-${{ matrix.shard }}-${{ github.run_id }}
           restore-keys: tff-state-
-      - name: audit
+      - name: audit shard ${{ matrix.shard }}/2
         env:
           EUDIC_COOKIE: ${{ secrets.EUDIC_COOKIE }}
           EUDIC_USER: ${{ secrets.EUDIC_USER }}
@@ -31,4 +35,84 @@ jobs:
           GH_PAT: ${{ secrets.GH_PAT }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           TFS_BASE: ${{ github.workspace }}/state
-        run: python3 tfs_engine.py audit
+          AUDIT_SHARD_INDEX: ${{ matrix.shard }}
+          AUDIT_SHARD_TOTAL: "2"
+        run: python3 tfs_engine.py audit --shard-index ${{ matrix.shard }} --shard-total 2
+      - name: save shard audit cache
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: state/audit_shard_${{ matrix.shard }}.json
+          key: tff-audit-shard-${{ matrix.shard }}-${{ github.run_id }}
+      - name: upload shard audit artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tff-audit-shard-${{ matrix.shard }}-${{ github.run_id }}
+          path: state/audit_shard_${{ matrix.shard }}.json
+          retention-days: 14
+          if-no-files-found: warn
+
+  summary:
+    needs: [audit]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: download shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tff-audit-shard-*-${{ github.run_id }}
+          path: shard_reports
+          merge-multiple: true
+      - name: aggregate shard reports
+        run: |
+          python3 - <<'PY'
+          import glob, json, os
+          cats = ("missing", "no_cover", "lrc_drift", "visible_ts", "no_desc")
+          agg = {
+              "shards_found": [],
+              "checked": 0,
+              "total_live": 0,
+              "truncated": False,
+              "bad_total": 0,
+              "channels": {},
+              "counts": {c: 0 for c in cats},
+          }
+          for p in sorted(glob.glob("shard_reports/audit_shard_*.json")):
+              d = json.loads(open(p, encoding="utf-8").read())
+              s = d.get("summary") or {}
+              agg["shards_found"].append(os.path.basename(p))
+              agg["checked"] += int(d.get("checked") or 0)
+              agg["total_live"] += int(d.get("total_live") or 0)
+              agg["truncated"] = agg["truncated"] or bool(s.get("truncated"))
+              agg["channels"].update(d.get("channels") or {})
+              for c in cats:
+                  agg["counts"][c] += len(d.get(c) or [])
+          agg["bad_total"] = sum(agg["counts"].values())
+          cov = (100.0 * agg["checked"] / agg["total_live"]) if agg["total_live"] else 0.0
+          agg["coverage_pct"] = round(cov, 2)
+          open("tff-audit-summary.json", "w", encoding="utf-8").write(
+              json.dumps(agg, ensure_ascii=False, indent=2)
+          )
+          print("TFF AUDIT COMBINED SUMMARY:", json.dumps(agg, ensure_ascii=False))
+          md = [
+              "## TFF Monthly Audit Summary",
+              f"- Shards collected: `{len(agg['shards_found'])}` ({', '.join(agg['shards_found'])})",
+              f"- Channels covered: `{len(agg['channels'])}`",
+              f"- Episodes checked: `{agg['checked']}/{agg['total_live']}` (`{agg['coverage_pct']}%`, truncated=`{agg['truncated']}`)",
+              f"- Anomalies (`bad_total={agg['bad_total']}`): `{agg['counts']}`",
+          ]
+          sp = os.environ.get("GITHUB_STEP_SUMMARY")
+          if sp:
+              with open(sp, "a", encoding="utf-8") as f:
+                  f.write("\n".join(md) + "\n")
+          PY
+      - name: upload combined summary artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tff-audit-summary-${{ github.run_id }}
+          path: tff-audit-summary.json
+          retention-days: 14
+          if-no-files-found: warn
